@@ -1,0 +1,772 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Composition;
+using System.Linq;
+using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using ArchiSteamFarm.Core;
+using ArchiSteamFarm.Plugins.Interfaces;
+using ArchiSteamFarm.Steam;
+using ArchiSteamFarm.Steam.Data;
+using ArchiSteamFarm.Steam.Exchange;
+using ArchiSteamFarm.Web.GitHub.Data;
+using SteamKit2;
+
+namespace ASFBulkMatch;
+
+[Export(typeof(IPlugin))]
+internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotModules, IGitHubPluginUpdates {
+	private const string ListingURL = "https://asf.justarchi.net/Api/Listing/Bots";
+	private static readonly SemaphoreSlim RunSemaphore = new(1, 1);
+	private static readonly ConcurrentDictionary<ulong, byte> SentOffers = new();
+	private static readonly ConcurrentDictionary<string, AutomationEntry> Automation = new();
+	private static readonly ConcurrentDictionary<string, CancellationTokenSource> AutomatedRuns = new();
+	private static CancellationTokenSource? ActiveRun;
+
+	private PluginConfig Config { get; set; } = new();
+
+	[JsonInclude]
+	public string Name => nameof(BulkMatchPlugin);
+
+	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
+
+	[JsonInclude]
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 3, 0, 0);
+
+	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
+		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
+		ReleaseAsset? fallback = preferred ?? releaseAssets.FirstOrDefault(asset => asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+
+		return Task.FromResult(fallback);
+	}
+
+	public Task OnLoaded(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+	public Task OnASFInit(IReadOnlyDictionary<string, JsonElement>? additionalConfigProperties = null, CancellationToken cancellationToken = default) {
+		if (additionalConfigProperties != null && additionalConfigProperties.TryGetValue(nameof(ASFBulkMatch), out JsonElement configElement) && configElement.ValueKind == JsonValueKind.Object) {
+			Config = new PluginConfig(configElement);
+		}
+
+		ASF.ArchiLogger.LogGenericInfo($"{Name} loaded. Commands: BULKMATCH, BULKMATCHDRY, BULKMATCHSTOP, BULKMATCHCANCEL, BULKMATCHSTATUS, BULKMATCHAUTO.");
+		StartOfferMonitor();
+
+		foreach (AutomationEntry entry in Automation.Values.ToList()) {
+			ConfigureAutomation(entry.Bot, entry.BotConfig);
+		}
+
+		return Task.CompletedTask;
+	}
+
+	public Task OnBotInit(Bot bot, CancellationToken cancellationToken = default) {
+		LoadBotState(bot);
+		StartOfferMonitor();
+
+		return Task.CompletedTask;
+	}
+
+	public Task OnBotDestroy(Bot bot, CancellationToken cancellationToken = default) {
+		StopAutomation(bot.BotName);
+
+		return Task.CompletedTask;
+	}
+
+	public Task OnBotInitModules(Bot bot, IReadOnlyDictionary<string, JsonElement>? additionalConfigProperties = null, CancellationToken cancellationToken = default) {
+		JsonElement? botConfig = null;
+		if (additionalConfigProperties != null && additionalConfigProperties.TryGetValue(nameof(ASFBulkMatch), out JsonElement botElement) && botElement.ValueKind == JsonValueKind.Object) {
+			botConfig = botElement;
+		}
+
+		ConfigureAutomation(bot, botConfig);
+
+		return Task.CompletedTask;
+	}
+
+	private void ConfigureAutomation(Bot bot, JsonElement? botConfig) {
+		StopAutomation(bot.BotName);
+
+		BotAutomationConfig? automation = Config.AutoBots.TryGetValue(bot.BotName, out BotAutomationConfig? global) ? global : null;
+
+		if (botConfig is JsonElement element && element.ValueKind == JsonValueKind.Object) {
+			automation = BotAutomationConfig.Parse(element, automation);
+		}
+
+		if (automation == null || !automation.Enabled || automation.IntervalMinutes < 1) {
+			return;
+		}
+
+		var entry = new AutomationEntry(new CancellationTokenSource(), automation.IntervalMinutes, automation.DryRun, automation.RunImmediately, bot, botConfig);
+		Automation[bot.BotName] = entry;
+
+		ASF.ArchiLogger.LogGenericInfo($"[{Name}] {bot.BotName}: automated matching {automation.IntervalMinutes} minute(s) after each run, dry run: {automation.DryRun}.");
+
+		_ = Task.Run(() => AutomationLoop(bot, entry), CancellationToken.None);
+	}
+
+	private static void StopAutomation(string botName) {
+		if (Automation.TryRemove(botName, out AutomationEntry? entry)) {
+			entry.Cts.Cancel();
+		}
+
+		if (AutomatedRuns.TryRemove(botName, out CancellationTokenSource? run)) {
+			run.Cancel();
+		}
+	}
+
+	private async Task AutomationLoop(Bot bot, AutomationEntry entry) {
+		try {
+			TimeSpan interval = TimeSpan.FromMinutes(entry.IntervalMinutes);
+
+			if (!entry.RunImmediately) {
+				await Task.Delay(interval, entry.Cts.Token).ConfigureAwait(false);
+			}
+
+			while (!entry.Cts.IsCancellationRequested) {
+				try {
+					await TriggerAutomated(bot, entry).ConfigureAwait(false);
+				} catch (Exception e) when (e is not OperationCanceledException) {
+					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Automated run for {bot.BotName} failed: {e.Message}");
+				}
+
+				// The next cycle starts only after this one has fully finished.
+				await Task.Delay(interval, entry.Cts.Token).ConfigureAwait(false);
+			}
+		} catch (OperationCanceledException) {
+			// Automation was disabled or the bot was destroyed.
+		}
+	}
+
+	private async Task TriggerAutomated(Bot bot, AutomationEntry entry) {
+		if (!bot.IsConnectedAndLoggedOn) {
+			return;
+		}
+
+		using CancellationTokenSource runCts = CancellationTokenSource.CreateLinkedTokenSource(entry.Cts.Token);
+		AutomatedRuns[bot.BotName] = runCts;
+
+		try {
+			string result = await RunBulkMatch(new[] { bot }, runCts.Token, entry.DryRun).ConfigureAwait(false);
+			bot.ArchiLogger.LogGenericInfo($"[{Name}] automated run: {result}");
+		} finally {
+			AutomatedRuns.TryRemove(bot.BotName, out _);
+		}
+	}
+
+	public async Task<string?> OnBotCommand(Bot bot, EBotUserAccess access, string message, string[] args, ulong steamID = 0, CancellationToken cancellationToken = default) {
+		if (args.Length == 0) {
+			return null;
+		}
+
+		string command = args[0].ToUpperInvariant();
+
+		if (command is "BULKMATCHSTATUS") {
+			return ActiveRun == null ? $"No manual run active. {SentOffers.Count} sent offers are tracked for cancellation." : "A manual BULKMATCH run is active. BULKMATCHSTOP will cancel it at the next offer.";
+		}
+
+		if (command is "BULKMATCHAUTO") {
+			return Automation.IsEmpty
+				? "No bots have automated matching enabled. Set AutoBots in ASF.json or an ASFBulkMatch section in a bot .json."
+				: string.Join("; ", Automation.Select(entry => $"{entry.Key}: every {entry.Value.IntervalMinutes} min, dry run {entry.Value.DryRun}"));
+		}
+
+		if (access < EBotUserAccess.Master) {
+			return command is "BULKMATCH" or "BULKMATCHDRY" or "BULKMATCHSTOP" or "BULKMATCHCANCEL" ? "This command requires Master access." : null;
+		}
+
+		if (command is "BULKMATCHCANCEL") {
+			return await CancelTrackedOffers(bot, cancellationToken).ConfigureAwait(false);
+		}
+
+		if (command is "BULKMATCHSTOP") {
+			ActiveRun?.Cancel();
+			foreach (CancellationTokenSource run in AutomatedRuns.Values) {
+				run.Cancel();
+			}
+
+			return Config.CancelOnStop ? "Stop requested; sent offers will also be cancelled." : "Stop requested at the next offer. Use BULKMATCHCANCEL to cancel what was already sent.";
+		}
+
+		if (command is not "BULKMATCH" and not "BULKMATCHDRY") {
+			return null;
+		}
+
+		if (!Config.Enabled) {
+			return $"{Name} is disabled in ASF.json.";
+		}
+
+		if (ActiveRun != null) {
+			return "A BULKMATCH run is already active. Use BULKMATCHSTOP first.";
+		}
+
+		string[] botNames = args.Skip(1).ToArray();
+		HashSet<Bot>? bots = botNames.Length > 0 ? Bot.GetBots(string.Join(',', botNames)) : Bot.GetBots("@ONLINE");
+
+		if (bots == null || bots.Count == 0) {
+			return "No online bots found.";
+		}
+
+		using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+		ActiveRun = linked;
+
+		try {
+			return await RunBulkMatch(bots, linked.Token, command is "BULKMATCHDRY").ConfigureAwait(false);
+		} finally {
+			ActiveRun = null;
+		}
+	}
+
+	private async Task<string> RunBulkMatch(IReadOnlyCollection<Bot> bots, CancellationToken cancellationToken, bool dryRun) {
+		if (!await RunSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false)) {
+			return "Another BULKMATCH operation is still finishing.";
+		}
+
+		try {
+			var sourceCards = new Dictionary<Bot, List<Asset>>();
+			var targets = new Dictionary<MatchTarget, List<Asset>>();
+
+			IReadOnlyCollection<Bot> onlineBots = Bot.BotsReadOnly?.Values.Where(bot => bot.IsConnectedAndLoggedOn).ToList() ?? bots.Where(bot => bot.IsConnectedAndLoggedOn).ToList();
+
+			foreach (Bot bot in onlineBots) {
+				cancellationToken.ThrowIfCancellationRequested();
+
+				List<Asset>? inventory = await GetOwnInventory(bot, null, cancellationToken).ConfigureAwait(false);
+				if (inventory == null) {
+					continue;
+				}
+
+				List<Asset> surplus = Surplus(inventory);
+				if (bots.Contains(bot)) {
+					sourceCards[bot] = surplus;
+				}
+
+				if (Config.MatchOwnBots) {
+					targets[new MatchTarget(bot.BotName, bot.SteamID, null, null, bot)] = surplus;
+				}
+			}
+
+			if (sourceCards.Count == 0) {
+				return "No online bot returned an inventory.";
+			}
+
+			Bot scanner = bots.First();
+			int errors = 0;
+
+			if (Config.MatchListing) {
+				List<ListingBot>? listing = await GetListing(scanner, cancellationToken).ConfigureAwait(false);
+				if (listing == null) {
+					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not fetch the ASF listing; continuing without it.");
+				} else {
+					foreach (ListingBot entry in listing.Take(Config.MaxListingBots)) {
+						cancellationToken.ThrowIfCancellationRequested();
+
+						if (entry.SteamID == 0 || bots.Any(bot => bot.SteamID == entry.SteamID) || IsBlacklisted(entry.SteamID) || entry.MaxTradeHoldDuration > Config.MaxTradeHold) {
+							continue;
+						}
+
+						List<Asset>? foreign = await GetListingInventory(scanner, entry.SteamID, cancellationToken).ConfigureAwait(false);
+						if (foreign == null) {
+							errors++;
+							if (errors >= Config.MaxErrors) {
+								ASF.ArchiLogger.LogGenericWarning($"[{Name}] Too many listing inventory errors, stopping scan.");
+
+								break;
+							}
+
+							continue;
+						}
+
+						var allowed = new HashSet<EAssetType>();
+						foreach (byte type in entry.MatchableTypes ?? new List<byte>()) {
+							if (Enum.IsDefined(typeof(EAssetType), type)) {
+								allowed.Add((EAssetType) type);
+							}
+						}
+
+						var target = new MatchTarget($"listing:{entry.Nickname ?? entry.SteamID.ToString()}", entry.SteamID, entry.TradeToken, allowed.Count > 0 ? allowed : null, null);
+						targets[target] = Surplus(foreign, allowed);
+
+						await Task.Delay(Config.ScanDelayMs, cancellationToken).ConfigureAwait(false);
+					}
+				}
+			}
+
+			if (Config.MatchFriends) {
+				foreach (Bot bot in bots) {
+					cancellationToken.ThrowIfCancellationRequested();
+
+					if (!bot.IsConnectedAndLoggedOn) {
+						continue;
+					}
+
+					foreach (SteamID friend in GetFriendIDs(bot)) {
+						if (bots.Any(b => b.SteamID == friend.ConvertToUInt64()) || IsBlacklisted(friend.ConvertToUInt64())) {
+							continue;
+						}
+
+						List<Asset>? foreign = await GetForeignInventory(bot, friend.ConvertToUInt64(), cancellationToken).ConfigureAwait(false);
+						if (foreign == null) {
+							errors++;
+							if (errors >= Config.MaxErrors) {
+								ASF.ArchiLogger.LogGenericWarning($"[{Name}] Too many friend inventory errors, stopping scan.");
+
+								break;
+							}
+
+							continue;
+						}
+
+						var target = new MatchTarget($"friend:{bot.SteamFriends.GetFriendPersonaName(friend)}", friend.ConvertToUInt64(), null, null, null);
+						targets[target] = Surplus(foreign);
+
+						await Task.Delay(Config.ScanDelayMs, cancellationToken).ConfigureAwait(false);
+					}
+				}
+			}
+
+			List<PendingTrade> trades = BuildTrades(sourceCards, targets, Config).ToList();
+			if (trades.Count == 0) {
+				return "No fair 1:1 matches found.";
+			}
+
+			ASF.ArchiLogger.LogGenericInfo($"[{Name}] {trades.Count} offers planned ({string.Join(", ", targets.Keys.Select(target => target.Name).Take(5))}).");
+
+			int sent = 0;
+			int failed = 0;
+			var slots = new Dictionary<Bot, int>();
+
+			if (!dryRun) {
+				foreach (Bot source in sourceCards.Keys) {
+					slots[source] = await GetAvailableOfferSlots(source, cancellationToken).ConfigureAwait(false);
+				}
+			}
+
+			foreach (PendingTrade trade in trades) {
+				cancellationToken.ThrowIfCancellationRequested();
+
+				if (dryRun) {
+					ASF.ArchiLogger.LogGenericInfo($"[{Name}] DRY RUN: {trade.Source.BotName} -> {trade.Target.Name}, {trade.Give.Count} card(s), apps: {string.Join(", ", trade.Give.Select(asset => asset.RealAppID).Distinct())}");
+					sent++;
+
+					continue;
+				}
+
+				string? token = trade.Target.Token;
+				if (trade.Target.LocalBot != null) {
+					token = await trade.Target.LocalBot.ArchiHandler.GetTradeToken(cancellationToken).ConfigureAwait(false);
+					if (string.IsNullOrEmpty(token)) {
+						token = trade.Target.LocalBot.BotConfig.SteamTradeToken;
+					}
+				}
+
+				bool tokenRequired = !trade.Target.Name.StartsWith("friend:", StringComparison.Ordinal);
+				if (!dryRun) {
+					if (slots.GetValueOrDefault(trade.Source) <= 0) {
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] {trade.Source.BotName} is out of free offer slots.");
+
+						break;
+					}
+
+					slots[trade.Source]--;
+				}
+
+				if (!tokenRequired || !string.IsNullOrEmpty(token)) {
+					(bool Success, HashSet<ulong>? TradeOfferIDs, HashSet<ulong>? MobileTradeOfferIDs) result = await trade.Source.ArchiWebHandler.SendTradeOffer(
+						trade.Target.SteamID, trade.Give, trade.Receive, token, Config.Message, true, cancellationToken: cancellationToken
+					).ConfigureAwait(false);
+
+					if (result.Success) {
+						sent++;
+						HashSet<ulong>? allOfferIDs = result.TradeOfferIDs;
+						if (result.MobileTradeOfferIDs != null) {
+							allOfferIDs ??= new HashSet<ulong>();
+							allOfferIDs.UnionWith(result.MobileTradeOfferIDs);
+						}
+
+						trackOffers(allOfferIDs);
+						TrackSentOffer(trade.Source, trade.Target, trade.Give, trade.Receive, allOfferIDs);
+						ASF.ArchiLogger.LogGenericInfo($"[{Name}] Sent {trade.Give.Count} card(s) from {trade.Source.BotName} to {trade.Target.Name}.");
+					} else {
+						failed++;
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Failed {trade.Source.BotName} -> {trade.Target.Name}.");
+					}
+				} else {
+					failed++;
+					ASF.ArchiLogger.LogGenericWarning($"[{Name}] No trade token for {trade.Target.Name}, skipping.");
+				}
+
+				await Task.Delay(Config.DelayMs, cancellationToken).ConfigureAwait(false);
+			}
+
+			if (Config.CancelOnStop && cancellationToken.IsCancellationRequested) {
+				await CancelTrackedOffers(bots.First(), cancellationToken).ConfigureAwait(false);
+			}
+
+			return dryRun
+				? $"BULKMATCH dry run: {sent} offers planned, none sent. See the ASF log for each trade."
+				: $"BULKMATCH finished: {sent} sent, {failed} failed, of {trades.Count} planned offers. {SentOffers.Count} offers tracked for BULKMATCHCANCEL.";
+		} catch (OperationCanceledException) {
+			return "BULKMATCH stopped by user.";
+		} finally {
+			RunSemaphore.Release();
+		}
+	}
+
+	private async Task<string> CancelTrackedOffers(Bot bot, CancellationToken cancellationToken) {
+		if (SentOffers.IsEmpty) {
+			return "No offers are tracked for cancellation.";
+		}
+
+		int cancelled = 0;
+		foreach (ulong offerID in SentOffers.Keys) {
+			cancellationToken.ThrowIfCancellationRequested();
+
+			if (await bot.ArchiWebHandler.CancelTradeOffer(offerID).ConfigureAwait(false)) {
+				cancelled++;
+				SentOffers.TryRemove(offerID, out _);
+			}
+		}
+
+		return $"Cancelled {cancelled} of {cancelled + SentOffers.Count} tracked offers.";
+	}
+
+	private static void trackOffers(HashSet<ulong>? tradeOfferIDs) {
+		if (tradeOfferIDs == null) {
+			return;
+		}
+
+		foreach (ulong offerID in tradeOfferIDs) {
+			SentOffers.TryAdd(offerID, 0);
+		}
+	}
+
+	private async Task<List<Asset>?> GetOwnInventory(Bot bot, Func<Asset, bool>? extraFilter, CancellationToken cancellationToken) {
+		if (extraFilter == null) {
+			List<Asset>? cached = GetCachedInventory(bot.SteamID);
+			if (cached != null) {
+				return cached;
+			}
+		}
+
+		Func<Asset, bool> filter = asset => asset.Tradable && asset.Type is EAssetType.TradingCard or EAssetType.FoilTradingCard && (Config.AppIDs.Count == 0 || Config.AppIDs.Contains(asset.RealAppID)) && (extraFilter == null || extraFilter(asset));
+		(HashSet<Asset>? Result, string Message) inventory = await bot.Actions.GetInventory(Asset.SteamAppID, Asset.SteamCommunityContextID, filter, cancellationToken: cancellationToken).ConfigureAwait(false);
+		List<Asset>? result = inventory.Result?.ToList();
+
+		if (result != null && extraFilter == null) {
+			CacheInventory(bot.SteamID, result);
+		}
+
+		return result;
+	}
+
+	private async Task<List<Asset>?> GetForeignInventory(Bot bot, ulong steamID, CancellationToken cancellationToken) {
+		List<Asset>? cached = GetCachedInventory(steamID);
+		if (cached != null) {
+			return cached;
+		}
+
+		var result = new List<Asset>();
+
+		try {
+			await foreach (Asset asset in bot.ArchiWebHandler.GetInventoryAsync(steamID, cancellationToken: cancellationToken)) {
+				if (asset.Tradable && asset.Type is EAssetType.TradingCard or EAssetType.FoilTradingCard && (Config.AppIDs.Count == 0 || Config.AppIDs.Contains(asset.RealAppID))) {
+					result.Add(asset);
+				}
+			}
+		} catch (Exception e) when (e is not OperationCanceledException) {
+			return null;
+		}
+
+		CacheInventory(steamID, result);
+
+		return result;
+	}
+
+	private async Task<List<Asset>?> GetListingInventory(Bot bot, ulong steamID, CancellationToken cancellationToken) => await GetForeignInventory(bot, steamID, cancellationToken).ConfigureAwait(false);
+
+	private static IEnumerable<SteamID> GetFriendIDs(Bot bot) {
+		if (!bot.IsConnectedAndLoggedOn) {
+			yield break;
+		}
+
+		int count = bot.SteamFriends.GetFriendCount();
+		for (int i = 0; i < count; i++) {
+			SteamID friend = bot.SteamFriends.GetFriendByIndex(i);
+			if (friend.AccountType == EAccountType.Individual) {
+				yield return friend;
+			}
+		}
+	}
+
+	private async Task<List<ListingBot>?> GetListing(Bot bot, CancellationToken cancellationToken) {
+		try {
+			using HttpClient client = new() { Timeout = TimeSpan.FromSeconds(30) };
+			client.DefaultRequestHeaders.UserAgent.ParseAdd($"{nameof(ASFBulkMatch)}/{Version}");
+			string json = await client.GetStringAsync(new Uri(ListingURL), cancellationToken).ConfigureAwait(false);
+			ListingResponse? response = JsonSerializer.Deserialize<ListingResponse>(json);
+
+			return response?.Result;
+		} catch (Exception e) when (e is not OperationCanceledException) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Listing fetch failed: {e.Message}");
+
+			return null;
+		}
+	}
+
+	private static List<Asset> Surplus(IReadOnlyCollection<Asset> inventory, ISet<EAssetType>? allowedTypes = null) {
+		var result = new List<Asset>();
+
+		foreach (IGrouping<(uint RealAppID, EAssetType Type, EAssetRarity Rarity), Asset> group in inventory.GroupBy(asset => (asset.RealAppID, asset.Type, asset.Rarity))) {
+			if (allowedTypes != null && !allowedTypes.Contains(group.Key.Type)) {
+				continue;
+			}
+
+			Dictionary<ulong, int> counts = group.GroupBy(asset => asset.ClassID).ToDictionary(g => g.Key, g => g.Sum(asset => (int) asset.Amount));
+			int minimum = counts.Values.Min();
+			var taken = new HashSet<ulong>();
+
+			foreach (Asset asset in group) {
+				if (counts[asset.ClassID] <= minimum || !taken.Add(asset.ClassID)) {
+					continue;
+				}
+
+				result.Add(asset);
+			}
+		}
+
+		return result;
+	}
+
+	private static IEnumerable<PendingTrade> BuildTrades(
+		IReadOnlyDictionary<Bot, List<Asset>> sources,
+		IReadOnlyDictionary<MatchTarget, List<Asset>> targets,
+		PluginConfig config
+	) {
+		var used = new HashSet<Asset>();
+		int produced = 0;
+
+		foreach ((Bot sourceBot, List<Asset> sourceCards) in sources) {
+			foreach ((MatchTarget target, List<Asset> targetCards) in targets) {
+				if (target.LocalBot == sourceBot) {
+					continue;
+				}
+
+				List<List<Asset>> groups = sourceCards.GroupBy(asset => (asset.RealAppID, asset.Type, asset.Rarity)).Select(group => group.ToList()).ToList();
+
+				foreach (List<Asset> group in groups) {
+					if (produced >= config.MaxOffers) {
+						yield break;
+					}
+
+					Asset example = group[0];
+					if (target.AllowedTypes != null && !target.AllowedTypes.Contains(example.Type)) {
+						continue;
+					}
+
+					List<Asset> give = group.Where(asset => !used.Contains(asset)).Take(config.MaxCardsPerOffer).ToList();
+					if (give.Count == 0) {
+						continue;
+					}
+
+					List<Asset> receive = targetCards
+						.Where(asset => !used.Contains(asset) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
+						.Take(give.Count)
+						.ToList();
+
+					if (receive.Count != give.Count || !Trading.IsFairExchange(give, receive)) {
+						continue;
+					}
+
+					foreach (Asset asset in give.Concat(receive)) {
+						used.Add(asset);
+					}
+
+					yield return new PendingTrade(sourceBot, target, give, receive);
+					produced++;
+				}
+			}
+		}
+	}
+
+	private sealed record AutomationEntry(CancellationTokenSource Cts, int IntervalMinutes, bool DryRun, bool RunImmediately, Bot Bot, JsonElement? BotConfig);
+
+	private sealed record MatchTarget(string Name, ulong SteamID, string? Token, HashSet<EAssetType>? AllowedTypes, Bot? LocalBot);
+
+	private sealed record PendingTrade(Bot Source, MatchTarget Target, List<Asset> Give, List<Asset> Receive);
+
+	private sealed class ListingResponse {
+		[JsonPropertyName("Result")]
+		public List<ListingBot>? Result { get; set; }
+	}
+
+	private sealed class ListingBot {
+		[JsonPropertyName("SteamID")]
+		public ulong SteamID { get; set; }
+
+		[JsonPropertyName("TradeToken")]
+		public string? TradeToken { get; set; }
+
+		[JsonPropertyName("Nickname")]
+		public string? Nickname { get; set; }
+
+		[JsonPropertyName("MatchableTypes")]
+		public List<byte>? MatchableTypes { get; set; }
+
+		[JsonPropertyName("MatchEverything")]
+		public bool MatchEverything { get; set; }
+
+		[JsonPropertyName("MaxTradeHoldDuration")]
+		public byte MaxTradeHoldDuration { get; set; }
+
+		[JsonPropertyName("TotalInventoryCount")]
+		public uint TotalInventoryCount { get; set; }
+	}
+
+	private sealed class BotAutomationConfig {
+		internal BotAutomationConfig() { }
+
+		internal BotAutomationConfig(int intervalMinutes) {
+			IntervalMinutes = intervalMinutes;
+		}
+
+		internal static BotAutomationConfig Parse(JsonElement element, BotAutomationConfig? fallback) {
+			var result = new BotAutomationConfig {
+				Enabled = fallback?.Enabled ?? true,
+				IntervalMinutes = fallback?.IntervalMinutes ?? 30,
+				DryRun = fallback?.DryRun ?? false,
+				RunImmediately = fallback?.RunImmediately ?? false,
+			};
+
+			if (element.TryGetProperty("Enabled", out JsonElement enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+				result.Enabled = enabled.GetBoolean();
+			}
+
+			if (element.TryGetProperty("IntervalMinutes", out JsonElement interval) && interval.TryGetInt32(out int minutes) && minutes >= 1) {
+				result.IntervalMinutes = minutes;
+			}
+
+			if (element.TryGetProperty("DryRun", out JsonElement dryRun) && dryRun.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+				result.DryRun = dryRun.GetBoolean();
+			}
+
+			if (element.TryGetProperty("RunImmediately", out JsonElement runImmediately) && runImmediately.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+				result.RunImmediately = runImmediately.GetBoolean();
+			}
+
+			return result;
+		}
+
+		internal bool Enabled { get; private set; } = true;
+		internal int IntervalMinutes { get; private set; } = 30;
+		internal bool DryRun { get; private set; }
+		internal bool RunImmediately { get; private set; }
+	}
+
+	private sealed class PluginConfig {
+		internal PluginConfig() { }
+
+		internal PluginConfig(JsonElement element) {
+			if (element.TryGetProperty("Enabled", out JsonElement enabled) && enabled.ValueKind == JsonValueKind.False) {
+				Enabled = false;
+			}
+
+			if (element.TryGetProperty("MatchListing", out JsonElement matchListing) && matchListing.ValueKind == JsonValueKind.False) {
+				MatchListing = false;
+			}
+
+			if (element.TryGetProperty("MatchFriends", out JsonElement matchFriends) && matchFriends.ValueKind == JsonValueKind.True) {
+				MatchFriends = true;
+			}
+
+			if (element.TryGetProperty("MatchOwnBots", out JsonElement matchOwnBots) && matchOwnBots.ValueKind == JsonValueKind.False) {
+				MatchOwnBots = false;
+			}
+
+			if (element.TryGetProperty("CancelOnStop", out JsonElement cancelOnStop) && cancelOnStop.ValueKind == JsonValueKind.True) {
+				CancelOnStop = true;
+			}
+
+			ReadInt(element, "DelayMs", value => DelayMs = value);
+			ReadInt(element, "ScanDelayMs", value => ScanDelayMs = value);
+			ReadInt(element, "MaxOffers", value => MaxOffers = value);
+			ReadInt(element, "MaxCardsPerOffer", value => MaxCardsPerOffer = Math.Min(value, 255));
+			ReadInt(element, "MaxListingBots", value => MaxListingBots = value);
+			ReadInt(element, "MaxTradeHold", value => MaxTradeHold = value);
+			ReadInt(element, "CacheMinutes", value => CacheMinutes = value);
+			ReadInt(element, "MaxErrors", value => MaxErrors = value);
+			ReadInt(element, "OfferCheckIntervalMinutes", value => OfferCheckIntervalMinutes = Math.Max(value, 1));
+			ReadInt(element, "OfferExpiryHours", value => OfferExpiryHours = Math.Max(value, 1));
+			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Max(value, 1));
+			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Max(value, 1));
+			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Min(Math.Max(value, 1), 5));
+			ReadInt(element, "AutoIntervalMinutes", value => DefaultAutoIntervalMinutes = value);
+
+			if (element.TryGetProperty("AutoBlacklist", out JsonElement autoBlacklist) && autoBlacklist.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+				AutoBlacklistEnabled = autoBlacklist.GetBoolean();
+			}
+
+			if (element.TryGetProperty("AutoBots", out JsonElement autoBots) && autoBots.ValueKind == JsonValueKind.Object) {
+				foreach (JsonProperty property in autoBots.EnumerateObject()) {
+					if (property.Value.ValueKind == JsonValueKind.Object) {
+						AutoBots[property.Name] = BotAutomationConfig.Parse(property.Value, new BotAutomationConfig(DefaultAutoIntervalMinutes));
+					} else if (property.Value.ValueKind == JsonValueKind.True) {
+						AutoBots[property.Name] = new BotAutomationConfig(DefaultAutoIntervalMinutes);
+					}
+				}
+			}
+
+			if (element.TryGetProperty("Message", out JsonElement message) && message.ValueKind == JsonValueKind.String) {
+				Message = message.GetString();
+			}
+
+			if (element.TryGetProperty("AppIDs", out JsonElement appIDs) && appIDs.ValueKind == JsonValueKind.Array) {
+				foreach (JsonElement appID in appIDs.EnumerateArray()) {
+					if (appID.TryGetUInt32(out uint value)) {
+						AppIDs.Add(value);
+					}
+				}
+			}
+
+			if (element.TryGetProperty("Blacklist", out JsonElement blacklist) && blacklist.ValueKind == JsonValueKind.Array) {
+				foreach (JsonElement steamID in blacklist.EnumerateArray()) {
+					if (steamID.TryGetUInt64(out ulong value)) {
+						Blacklist.Add(value);
+					}
+				}
+			}
+		}
+
+		private static void ReadInt(JsonElement element, string name, Action<int> assign) {
+			if (element.TryGetProperty(name, out JsonElement value) && value.TryGetInt32(out int number) && number >= 0) {
+				assign(number);
+			}
+		}
+
+		internal bool Enabled { get; private set; } = true;
+		internal bool MatchListing { get; private set; } = true;
+		internal bool MatchFriends { get; private set; }
+		internal bool MatchOwnBots { get; private set; } = true;
+		internal bool CancelOnStop { get; private set; }
+		internal int DelayMs { get; private set; } = 5000;
+		internal int ScanDelayMs { get; private set; } = 1500;
+		internal int MaxOffers { get; private set; } = 50;
+		internal int MaxCardsPerOffer { get; private set; } = 25;
+		internal int MaxListingBots { get; private set; } = 50;
+		internal int MaxTradeHold { get; private set; } = 15;
+		internal int CacheMinutes { get; private set; } = 10;
+		internal int MaxErrors { get; private set; } = 3;
+		internal int OfferCheckIntervalMinutes { get; private set; } = 5;
+		internal int OfferExpiryHours { get; private set; } = 24;
+		internal int DeclineThreshold { get; private set; } = 3;
+		internal int InventoryCacheMinutes { get; private set; } = 30;
+		internal int MaxActiveOffers { get; private set; } = 5;
+		internal bool AutoBlacklistEnabled { get; private set; } = true;
+		internal string? Message { get; private set; } = "ASF BulkMatch";
+		internal HashSet<uint> AppIDs { get; } = new();
+		internal HashSet<ulong> Blacklist { get; } = new();
+		internal Dictionary<string, BotAutomationConfig> AutoBots { get; } = new(StringComparer.OrdinalIgnoreCase);
+		internal int DefaultAutoIntervalMinutes { get; private set; } = 30;
+	}
+}

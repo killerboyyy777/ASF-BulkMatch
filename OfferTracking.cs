@@ -1,0 +1,246 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using ArchiSteamFarm.Core;
+using ArchiSteamFarm.Plugins.Interfaces;
+using ArchiSteamFarm.Steam;
+using ArchiSteamFarm.Steam.Data;
+using ArchiSteamFarm.Steam.Exchange;
+using SteamKit2;
+
+namespace ASFBulkMatch;
+
+internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
+	private const string OffersStorageKey = "ASFBulkMatch-SentOffers";
+	private const string BlacklistStorageKey = "ASFBulkMatch-Blacklist";
+
+	private static readonly ConcurrentDictionary<string, List<TrackedOffer>> TrackedOffers = new();
+	private static readonly ConcurrentDictionary<ulong, int> AutoBlacklist = new();
+	private static readonly ConcurrentDictionary<ulong, CachedInventory> Inventories = new();
+	private static Bot? StateBot;
+	private static CancellationTokenSource? OfferMonitorCts;
+
+	public Task OnBotTradeOfferResults(Bot bot, IReadOnlyCollection<ParseTradeResult> tradeResults, CancellationToken cancellationToken = default) {
+		foreach (ParseTradeResult result in tradeResults.Where(result => result.Result == ETradeResult.Accepted && result.Confirmed)) {
+			ApplyAcceptedTransfer(bot.SteamID, 0, result.ItemsToGive, result.ItemsToReceive);
+		}
+
+		return Task.CompletedTask;
+	}
+
+	internal void LoadBotState(Bot bot) {
+		StateBot ??= bot;
+
+		try {
+			JsonElement stored = bot.BotDatabase.LoadFromJsonStorage(OffersStorageKey);
+			if (stored.ValueKind == JsonValueKind.Array) {
+				List<TrackedOffer>? offers = JsonSerializer.Deserialize<List<TrackedOffer>>(stored.GetRawText());
+				if (offers != null) {
+					TrackedOffers[bot.BotName] = offers;
+				}
+			}
+
+			JsonElement blacklist = bot.BotDatabase.LoadFromJsonStorage(BlacklistStorageKey);
+			if (blacklist.ValueKind == JsonValueKind.Array) {
+				foreach (JsonElement entry in blacklist.EnumerateArray()) {
+					if (entry.TryGetUInt64(out ulong steamID)) {
+						AutoBlacklist.TryAdd(steamID, 0);
+					}
+				}
+			}
+		} catch (Exception e) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not load tracked offers for {bot.BotName}: {e.Message}");
+		}
+	}
+
+	internal void StartOfferMonitor() {
+		if (OfferMonitorCts != null) {
+			return;
+		}
+
+		OfferMonitorCts = new CancellationTokenSource();
+		_ = Task.Run(() => OfferMonitor(OfferMonitorCts.Token), CancellationToken.None);
+	}
+
+	internal bool IsBlacklisted(ulong steamID) => Config.Blacklist.Contains(steamID) || AutoBlacklist.ContainsKey(steamID);
+
+	internal List<Asset>? GetCachedInventory(ulong steamID) => Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(Config.InventoryCacheMinutes) ? cached.Cards : null;
+
+	internal void CacheInventory(ulong steamID, List<Asset> cards) => Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
+
+	private void TrackSentOffer(Bot source, MatchTarget target, List<Asset> give, List<Asset> receive, HashSet<ulong>? offerIDs) {
+		if (offerIDs == null || offerIDs.Count == 0) {
+			return;
+		}
+
+		List<TrackedOffer> offers = TrackedOffers.GetOrAdd(source.BotName, _ => new List<TrackedOffer>());
+
+		foreach (ulong offerID in offerIDs) {
+			offers.Add(new TrackedOffer {
+				OfferID = offerID,
+				PartnerSteamID = target.SteamID,
+				PartnerName = target.Name,
+				IsListing = target.Name.StartsWith("listing:", StringComparison.Ordinal),
+				SentAt = DateTime.UtcNow,
+				GivenAssetIDs = give.Select(asset => asset.AssetID).ToList(),
+				ReceivedAssetIDs = receive.Select(asset => asset.AssetID).ToList(),
+			});
+		}
+
+		SaveBotState(source);
+	}
+
+	internal async Task<int> GetAvailableOfferSlots(Bot bot, CancellationToken cancellationToken) {
+		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, false, true, false, cancellationToken).ConfigureAwait(false);
+		int active = offers?.Count(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow) ?? 0;
+
+		return Math.Max(0, Config.MaxActiveOffers - active);
+	}
+
+	private async Task OfferMonitor(CancellationToken cancellationToken) {
+		while (!cancellationToken.IsCancellationRequested) {
+			try {
+				await Task.Delay(TimeSpan.FromMinutes(Config.OfferCheckIntervalMinutes), cancellationToken).ConfigureAwait(false);
+				await ReconcileOffers(cancellationToken).ConfigureAwait(false);
+			} catch (OperationCanceledException) {
+				break;
+			} catch (Exception e) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Offer monitor error: {e.Message}");
+			}
+		}
+	}
+
+	private async Task ReconcileOffers(CancellationToken cancellationToken) {
+		foreach ((string botName, List<TrackedOffer> offers) in TrackedOffers) {
+			Bot? bot = Bot.BotsReadOnly?.Values.FirstOrDefault(candidate => candidate.BotName == botName);
+			if (bot == null || offers.Count == 0) {
+				continue;
+			}
+
+			HashSet<TradeOffer>? current = await bot.ArchiWebHandler.GetTradeOffers(false, false, true, true, cancellationToken).ConfigureAwait(false);
+			if (current == null) {
+				continue;
+			}
+
+			List<TrackedOffer> remaining = new(offers);
+
+			foreach (TrackedOffer tracked in offers) {
+				TradeOffer? offer = current.FirstOrDefault(candidate => candidate.TradeOfferID == tracked.OfferID);
+				if (offer == null) {
+					continue;
+				}
+
+				switch (offer.State) {
+					case ETradeOfferState.Accepted:
+						ApplyAcceptedTransfer(bot.SteamID, tracked.PartnerSteamID, offer.ItemsToGiveReadOnly, offer.ItemsToReceiveReadOnly);
+						remaining.Remove(tracked);
+						break;
+					case ETradeOfferState.Declined:
+						HandleDecline(tracked);
+						remaining.Remove(tracked);
+						break;
+					case ETradeOfferState.Canceled:
+					case ETradeOfferState.Expired:
+					case ETradeOfferState.Invalid:
+					case ETradeOfferState.InvalidItems:
+					case ETradeOfferState.Reverted:
+					case ETradeOfferState.CanceledBySecondFactor:
+						remaining.Remove(tracked);
+						break;
+					case ETradeOfferState.Active:
+					case ETradeOfferState.CreatedNeedsConfirmation:
+					case ETradeOfferState.InEscrow:
+						if (DateTime.UtcNow - tracked.SentAt > TimeSpan.FromHours(Config.OfferExpiryHours) || IsBlacklisted(tracked.PartnerSteamID)) {
+							if (await bot.ArchiWebHandler.CancelTradeOffer(tracked.OfferID, cancellationToken).ConfigureAwait(false)) {
+								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
+								remaining.Remove(tracked);
+							}
+						}
+
+						break;
+				}
+			}
+
+			if (remaining.Count != offers.Count) {
+				TrackedOffers[botName] = remaining;
+				SaveBotState(bot);
+			}
+		}
+	}
+
+	private void HandleDecline(TrackedOffer tracked) {
+		if (!tracked.IsListing || !Config.AutoBlacklistEnabled) {
+			return;
+		}
+
+		int count = AutoBlacklist.AddOrUpdate(tracked.PartnerSteamID, 1, (_, current) => current + 1);
+		if (count < Config.DeclineThreshold) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] {tracked.PartnerName} declined offer {tracked.OfferID} ({count}/{Config.DeclineThreshold}).");
+
+			return;
+		}
+
+		AutoBlacklist.TryAdd(tracked.PartnerSteamID, count);
+		ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {tracked.PartnerName} ({tracked.PartnerSteamID}) after {count} declined offers.");
+		SaveBotState(StateBot);
+	}
+
+	private static void ApplyAcceptedTransfer(ulong sourceSteamID, ulong targetSteamID, IReadOnlyCollection<Asset>? given, IReadOnlyCollection<Asset>? received) {
+		if (given != null && Inventories.TryGetValue(sourceSteamID, out CachedInventory? source)) {
+			HashSet<ulong> givenIDs = given.Select(asset => asset.AssetID).ToHashSet();
+			source.Cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID));
+			source.Cards.AddRange(received ?? Array.Empty<Asset>());
+			Inventories[sourceSteamID] = new CachedInventory(DateTime.UtcNow, source.Cards);
+		}
+
+		if (targetSteamID != 0 && received != null && Inventories.TryGetValue(targetSteamID, out CachedInventory? target)) {
+			HashSet<ulong> receivedIDs = received.Select(asset => asset.AssetID).ToHashSet();
+			target.Cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID));
+			target.Cards.AddRange(given ?? Array.Empty<Asset>());
+			Inventories[targetSteamID] = new CachedInventory(DateTime.UtcNow, target.Cards);
+		}
+	}
+
+	private void SaveBotState(Bot? bot) {
+		if (bot == null) {
+			return;
+		}
+
+		try {
+			bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, TrackedOffers.GetValueOrDefault(bot.BotName) ?? new List<TrackedOffer>());
+			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, AutoBlacklist.Keys.ToList());
+		} catch (Exception e) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
+		}
+	}
+
+	private sealed record CachedInventory(DateTime At, List<Asset> Cards);
+
+	private sealed class TrackedOffer {
+		[JsonPropertyName("OfferID")]
+		public ulong OfferID { get; set; }
+
+		[JsonPropertyName("PartnerSteamID")]
+		public ulong PartnerSteamID { get; set; }
+
+		[JsonPropertyName("PartnerName")]
+		public string PartnerName { get; set; } = "";
+
+		[JsonPropertyName("IsListing")]
+		public bool IsListing { get; set; }
+
+		[JsonPropertyName("SentAt")]
+		public DateTime SentAt { get; set; }
+
+		[JsonPropertyName("GivenAssetIDs")]
+		public List<ulong> GivenAssetIDs { get; set; } = new();
+
+		[JsonPropertyName("ReceivedAssetIDs")]
+		public List<ulong> ReceivedAssetIDs { get; set; } = new();
+	}
+}

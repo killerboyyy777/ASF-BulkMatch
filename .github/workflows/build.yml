@@ -1,0 +1,20 @@
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Fetch ASF compile references
+        run: pwsh ./tools/fetch-refs.ps1
+      - name: Build
+        run: dotnet build ASF-BulkMatch.csproj -c Release --nologo
