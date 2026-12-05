@@ -36,7 +36,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 0, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 4, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -344,11 +344,11 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			int sent = 0;
 			int failed = 0;
-			var slots = new Dictionary<Bot, int>();
+			var capacity = new Dictionary<Bot, (int Slots, HashSet<ulong> Partners)>();
 
 			if (!dryRun) {
 				foreach (Bot source in sourceCards.Keys) {
-					slots[source] = await GetAvailableOfferSlots(source, cancellationToken).ConfigureAwait(false);
+					capacity[source] = await GetOfferCapacity(source, cancellationToken).ConfigureAwait(false);
 				}
 			}
 
@@ -372,13 +372,31 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 				bool tokenRequired = !trade.Target.Name.StartsWith("friend:", StringComparison.Ordinal);
 				if (!dryRun) {
-					if (slots.GetValueOrDefault(trade.Source) <= 0) {
+					if (!capacity.TryGetValue(trade.Source, out var sourceCapacity)) {
+						continue;
+					}
+
+					if (sourceCapacity.Slots <= 0) {
 						ASF.ArchiLogger.LogGenericWarning($"[{Name}] {trade.Source.BotName} is out of free offer slots.");
 
 						break;
 					}
 
-					slots[trade.Source]--;
+					if (sourceCapacity.Partners.Contains(trade.Target.SteamID)) {
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {trade.Target.Name}: an offer to that partner is already active.");
+
+						continue;
+					}
+
+					if (IsPartnerCoolingDown(trade.Source.SteamID, trade.Target.SteamID)) {
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {trade.Target.Name}: partner cooldown is still active.");
+
+						continue;
+					}
+
+					sourceCapacity.Slots--;
+					sourceCapacity.Partners.Add(trade.Target.SteamID);
+					capacity[trade.Source] = sourceCapacity;
 				}
 
 				if (!tokenRequired || !string.IsNullOrEmpty(token)) {
@@ -388,6 +406,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 					if (result.Success) {
 						sent++;
+						MarkPartnerSent(trade.Source.SteamID, trade.Target.SteamID);
 						HashSet<ulong>? allOfferIDs = result.TradeOfferIDs;
 						if (result.MobileTradeOfferIDs != null) {
 							allOfferIDs ??= new HashSet<ulong>();
@@ -605,11 +624,12 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		PluginConfig config
 	) {
 		var used = new HashSet<Asset>();
+		var usedTargets = new HashSet<ulong>();
 		int produced = 0;
 
 		foreach ((Bot sourceBot, List<Asset> sourceCards) in sources) {
 			foreach ((MatchTarget target, List<Asset> targetCards) in targets) {
-				if (target.LocalBot == sourceBot) {
+				if (target.LocalBot == sourceBot || !usedTargets.Add(target.SteamID)) {
 					continue;
 				}
 
@@ -761,6 +781,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Max(value, 1));
 			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Max(value, 1));
 			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Min(Math.Max(value, 1), 5));
+			ReadInt(element, "PartnerCooldownHours", value => PartnerCooldownHours = Math.Max(value, 1));
 			ReadInt(element, "AutoIntervalMinutes", value => DefaultAutoIntervalMinutes = value);
 
 			if (element.TryGetProperty("AutoBlacklist", out JsonElement autoBlacklist) && autoBlacklist.ValueKind is JsonValueKind.True or JsonValueKind.False) {
@@ -822,6 +843,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		internal int DeclineThreshold { get; private set; } = 3;
 		internal int InventoryCacheMinutes { get; private set; } = 30;
 		internal int MaxActiveOffers { get; private set; } = 5;
+		internal int PartnerCooldownHours { get; private set; } = 6;
 		internal bool AutoBlacklistEnabled { get; private set; } = true;
 		internal string? Message { get; private set; } = "ASF BulkMatch";
 		internal HashSet<uint> AppIDs { get; } = new();

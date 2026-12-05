@@ -23,6 +23,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 	private static readonly ConcurrentDictionary<string, List<TrackedOffer>> TrackedOffers = new();
 	private static readonly ConcurrentDictionary<ulong, int> AutoBlacklist = new();
+	private static readonly ConcurrentDictionary<string, DateTime> RecentPartners = new();
 	private static readonly ConcurrentDictionary<ulong, CachedInventory> Inventories = new();
 	private static Bot? StateBot;
 	private static CancellationTokenSource? OfferMonitorCts;
@@ -61,6 +62,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					});
 				}
 
+				foreach (TrackedOffer offer in offers) {
+					RecentPartners[$"{bot.SteamID}:{offer.PartnerSteamID}"] = offer.SentAt;
+				}
+
 				TrackedOffers[bot.BotName] = offers;
 			}
 
@@ -88,6 +93,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 	internal bool IsBlacklisted(ulong steamID) => Config.Blacklist.Contains(steamID) || AutoBlacklist.ContainsKey(steamID);
 
+	internal bool IsPartnerCoolingDown(ulong sourceSteamID, ulong targetSteamID) => RecentPartners.TryGetValue($"{sourceSteamID}:{targetSteamID}", out DateTime sentAt) && DateTime.UtcNow - sentAt < TimeSpan.FromHours(Config.PartnerCooldownHours);
+
+	internal void MarkPartnerSent(ulong sourceSteamID, ulong targetSteamID) => RecentPartners[$"{sourceSteamID}:{targetSteamID}"] = DateTime.UtcNow;
+
 	internal List<Asset>? GetCachedInventory(ulong steamID) => Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(Config.InventoryCacheMinutes) ? cached.Cards : null;
 
 	internal void CacheInventory(ulong steamID, List<Asset> cards) => Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
@@ -114,11 +123,11 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		SaveBotState(source);
 	}
 
-	internal async Task<int> GetAvailableOfferSlots(Bot bot, CancellationToken cancellationToken) {
-		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, false, true, false, cancellationToken).ConfigureAwait(false);
-		int active = offers?.Count(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow) ?? 0;
+	internal async Task<(int Slots, HashSet<ulong> Partners)> GetOfferCapacity(Bot bot, CancellationToken cancellationToken) {
+		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, true, true, false, cancellationToken).ConfigureAwait(false);
+		List<TradeOffer> active = offers?.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow).ToList() ?? new List<TradeOffer>();
 
-		return Math.Max(0, Config.MaxActiveOffers - active);
+		return (Math.Max(0, Config.MaxActiveOffers - active.Count), active.Select(offer => offer.OtherSteamID64).ToHashSet());
 	}
 
 	private async Task OfferMonitor(CancellationToken cancellationToken) {

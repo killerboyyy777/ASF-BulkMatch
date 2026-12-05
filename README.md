@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact assembly version, for example `1.3.1.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
+Releases must be tagged with the exact assembly version, for example `1.4.4.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
 
 ## Commands
 
@@ -181,11 +181,23 @@ Inventories are cached by SteamID and reused within `InventoryCacheMinutes`, so 
 
 ## Installation
 
-1. Copy `bin/Release/net11.0/ASF-BulkMatch.dll` into `plugins/ASFBulkMatch/` under your ASF installation.
-2. Restart ASF.
-3. Look for `ASF BulkMatch loaded` in the startup log.
+Every release attaches `ASF-BulkMatch.dll` directly and also provides `ASF-BulkMatch-V7.zip` containing the same DLL. Both ASF variants use the same DLL.
 
-Do not leave loose DLLs directly in `plugins\`. ASF scans subfolders for assemblies.
+1. Download `ASF-BulkMatch.dll` from the latest release, or build it yourself.
+2. Create `plugins/ASFBulkMatch/` under your ASF directory.
+3. Copy the DLL into that folder. The file name must stay `ASF-BulkMatch.dll` so ASF's plugin updater can replace it.
+4. Restart ASF.
+5. Check the startup log for `ASF BulkMatch loaded`. You can also send `BULKMATCHSTATUS` through the console, Steam chat or IPC.
+6. Add `ASF-BulkMatch` to `PluginsUpdateList` in `ASF.json` if you want ASF to update it automatically.
+
+PowerShell example for a local ASF in `C:\ASF\core`:
+
+```powershell
+New-Item -ItemType Directory -Force "C:\ASF\core\plugins\ASFBulkMatch" | Out-Null
+Copy-Item ".\ASF-BulkMatch.dll" "C:\ASF\core\plugins\ASFBulkMatch\" -Force
+```
+
+Stop ASF before replacing the DLL. Do not leave loose DLLs directly in `plugins\`, since ASF scans subfolders for assemblies. Do not store backups inside `plugins\` either.
 
 ## Building
 

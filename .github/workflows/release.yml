@@ -20,16 +20,18 @@ jobs:
         run: pwsh ./tools/fetch-refs.ps1
       - name: Publish
         run: dotnet publish ASF-BulkMatch.csproj -c Release -o publish --nologo
-      - name: Package plugin asset
+      - name: Package plugin assets
         run: |
+          cp publish/ASF-BulkMatch.dll ./ASF-BulkMatch.dll
           cd publish
           zip ../ASF-BulkMatch-V7.zip ASF-BulkMatch.dll
           cd ..
-          sha512sum ASF-BulkMatch-V7.zip > SHA512SUMS
+          sha512sum ASF-BulkMatch.dll ASF-BulkMatch-V7.zip > SHA512SUMS
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
+            ASF-BulkMatch.dll
             ASF-BulkMatch-V7.zip
             SHA512SUMS
