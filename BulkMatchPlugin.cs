@@ -27,6 +27,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	private static readonly ConcurrentDictionary<string, AutomationEntry> Automation = new();
 	private static readonly ConcurrentDictionary<string, CancellationTokenSource> AutomatedRuns = new();
 	private static CancellationTokenSource? ActiveRun;
+	private static string CurrentScanId = Guid.NewGuid().ToString("N");
 
 	private PluginConfig Config { get; set; } = new();
 
@@ -36,7 +37,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 7, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 0, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -237,6 +238,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		}
 
 		try {
+			CurrentScanId = Guid.NewGuid().ToString("N");
 			var sourceCards = new Dictionary<Bot, List<Asset>>();
 			var targets = new Dictionary<MatchTarget, List<Asset>>();
 
@@ -423,7 +425,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						ASF.ArchiLogger.LogGenericInfo($"[{Name}] Sent {trade.Give.Count} card(s) from {trade.Source.BotName} to {trade.Target.Name}.");
 					} else {
 						failed++;
-						RecordListingFailure(trade.Target.SteamID, trade.Target.Name);
+						RecordListingFailure(trade.Target.SteamID, trade.Target.Name, CurrentScanId);
 						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Failed {trade.Source.BotName} -> {trade.Target.Name}.");
 					}
 				} else {
@@ -785,6 +787,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			ReadInt(element, "OfferCheckIntervalMinutes", value => OfferCheckIntervalMinutes = Math.Max(value, 1));
 			ReadInt(element, "OfferExpiryHours", value => OfferExpiryHours = Math.Max(value, 1));
 			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Max(value, 1));
+			ReadInt(element, "AutoBlacklistExpireHours", value => AutoBlacklistExpireHours = value);
 			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Max(value, 1));
 			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Min(Math.Max(value, 1), 5));
 			ReadInt(element, "PartnerCooldownHours", value => PartnerCooldownHours = Math.Max(value, 1));
@@ -847,6 +850,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		internal int OfferCheckIntervalMinutes { get; private set; } = 5;
 		internal int OfferExpiryHours { get; private set; } = 24;
 		internal int DeclineThreshold { get; private set; } = 3;
+		internal int AutoBlacklistExpireHours { get; private set; }
 		internal int InventoryCacheMinutes { get; private set; } = 30;
 		internal int MaxActiveOffers { get; private set; } = 5;
 		internal int PartnerCooldownHours { get; private set; } = 6;

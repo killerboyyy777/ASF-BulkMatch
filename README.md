@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact assembly version, for example `1.4.7.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
+Releases must be tagged with the exact assembly version, for example `1.5.0.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
 
 ## Commands
 
@@ -121,6 +121,7 @@ With no bot names, `BULKMATCH` uses every online bot. Run `BULKMATCHDRY` before 
     "OfferExpiryHours": 24,
     "DeclineThreshold": 3,
     "AutoBlacklist": true,
+    "AutoBlacklistExpireHours": 0,
     "MaxActiveOffers": 5,
     "CancelOnStop": false,
     "Message": "ASF BulkMatch",
@@ -149,8 +150,9 @@ With no bot names, `BULKMATCH` uses every online bot. Run `BULKMATCHDRY` before 
 | `InventoryCacheMinutes` | `30` | Reuses cached inventories, including after offers are accepted. |
 | `OfferCheckIntervalMinutes` | `5` | How often sent offers are reconciled with Steam. |
 | `OfferExpiryHours` | `24` | Cancels active offers older than this. |
-| `DeclineThreshold` | `3` | Listing bot declines before the automatic blacklist takes effect. |
-| `AutoBlacklist` | `true` | Enables the decline-based blacklist. |
+| `DeclineThreshold` | `3` | Failed scans before an automatic blacklist entry is added. |
+| `AutoBlacklist` | `true` | Enables the automatic blacklist. |
+| `AutoBlacklistExpireHours` | `0` | Hours before an automatic entry expires. `0` keeps it permanently. |
 | `MaxActiveOffers` | `5` | Outgoing offer cap per bot. Steam allows 5. |
 | `CancelOnStop` | `false` | `BULKMATCHSTOP` also cancels sent offers. |
 | `Message` | `ASF BulkMatch` | Trade offer message. |
@@ -173,7 +175,7 @@ Every sent offer is recorded with its partner, timestamp and asset IDs in the bo
 
 **Accepted.** The cached inventory of both sides changes. You lose the cards you gave and gain the cards you received. Incoming trades accepted by ASF update the same cache through `IBotTradeOfferResults`.
 
-**Declined.** The listing bot's decline count rises. After `DeclineThreshold` declines, the plugin adds its SteamID to the automatic blacklist, saves it in the bot database and skips it in later runs.
+**Declined or failed.** A listing bot gets at most one strike per scan, whether an offer was declined or the send failed. After `DeclineThreshold` separate scans with a strike, its SteamID goes into the automatic blacklist and is saved in the bot database. `AutoBlacklistExpireHours` sets a lifetime for that entry; `0` means it never expires. A successful offer does not clear strikes.
 
 **Active past `OfferExpiryHours`**, which defaults to 24, or active to a blacklisted partner. The plugin cancels the offer. It only cancels offers Steam still reports as active.
 

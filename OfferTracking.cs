@@ -22,7 +22,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private const string BlacklistStorageKey = "ASFBulkMatch-Blacklist";
 
 	private static readonly ConcurrentDictionary<string, List<TrackedOffer>> TrackedOffers = new();
-	private static readonly ConcurrentDictionary<ulong, int> AutoBlacklist = new();
+	private static readonly ConcurrentDictionary<ulong, BlacklistEntry> AutoBlacklist = new();
 	private static readonly ConcurrentDictionary<string, DateTime> RecentPartners = new();
 	private static readonly ConcurrentDictionary<ulong, CachedInventory> Inventories = new();
 	private static Bot? StateBot;
@@ -56,6 +56,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 						PartnerSteamID = ReadUInt64(item, "PartnerSteamID"),
 						PartnerName = item.TryGetProperty("PartnerName", out JsonElement name) ? name.GetString() ?? "" : "",
 						IsListing = item.TryGetProperty("IsListing", out JsonElement listing) && listing.ValueKind == JsonValueKind.True,
+						ScanID = item.TryGetProperty("ScanID", out JsonElement scan) ? scan.GetString() ?? "" : "",
 						SentAt = sentAt,
 						GivenAssetIDs = ReadIDList(item, "GivenAssetIDs"),
 						ReceivedAssetIDs = ReadIDList(item, "ReceivedAssetIDs"),
@@ -72,8 +73,21 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			JsonElement blacklist = bot.BotDatabase.LoadFromJsonStorage(BlacklistStorageKey);
 			if (blacklist.ValueKind == JsonValueKind.Array) {
 				foreach (JsonElement entry in blacklist.EnumerateArray()) {
-					if (entry.TryGetUInt64(out ulong steamID)) {
-						AutoBlacklist.TryAdd(steamID, 0);
+					if (entry.ValueKind == JsonValueKind.Object) {
+						ulong steamID = ReadUInt64(entry, "SteamID");
+						if (steamID == 0) {
+							continue;
+						}
+
+						DateTime.TryParse(entry.TryGetProperty("BlacklistedAt", out JsonElement blacklistedAt) ? blacklistedAt.GetString() : null, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime whenBlacklisted);
+
+						AutoBlacklist.TryAdd(steamID, new BlacklistEntry {
+							Count = entry.TryGetProperty("Count", out JsonElement count) && count.TryGetInt32(out int value) ? value : 0,
+							LastStrikeScan = entry.TryGetProperty("LastStrikeScan", out JsonElement scan) ? scan.GetString() ?? "" : "",
+							BlacklistedAt = whenBlacklisted,
+						});
+					} else if (entry.TryGetUInt64(out ulong legacyID)) {
+						AutoBlacklist.TryAdd(legacyID, new BlacklistEntry { Count = Config.DeclineThreshold, BlacklistedAt = DateTime.UtcNow });
 					}
 				}
 			}
@@ -105,15 +119,32 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
-	internal void RecordListingFailure(ulong partnerSteamID, string partnerName) {
-		if (!Config.AutoBlacklistEnabled || !partnerName.StartsWith("listing:", StringComparison.Ordinal)) {
+	internal void RecordListingFailure(ulong partnerSteamID, string partnerName, string scanID) {
+		if (!partnerName.StartsWith("listing:", StringComparison.Ordinal)) {
 			return;
 		}
 
-		HandleDecline(new TrackedOffer { PartnerSteamID = partnerSteamID, PartnerName = partnerName, IsListing = true });
+		RecordStrike(partnerSteamID, partnerName, scanID);
 	}
 
-	internal bool IsBlacklisted(ulong steamID) => Config.Blacklist.Contains(steamID) || AutoBlacklist.ContainsKey(steamID);
+	internal bool IsBlacklisted(ulong steamID) {
+		if (Config.Blacklist.Contains(steamID)) {
+			return true;
+		}
+
+		if (!AutoBlacklist.TryGetValue(steamID, out BlacklistEntry? entry) || entry.BlacklistedAt == default) {
+			return false;
+		}
+
+		if (Config.AutoBlacklistExpireHours > 0 && DateTime.UtcNow - entry.BlacklistedAt > TimeSpan.FromHours(Config.AutoBlacklistExpireHours)) {
+			AutoBlacklist.TryRemove(steamID, out _);
+			SaveBotState(StateBot);
+
+			return false;
+		}
+
+		return true;
+	}
 
 	internal bool IsPartnerCoolingDown(ulong sourceSteamID, ulong targetSteamID) => RecentPartners.TryGetValue($"{sourceSteamID}:{targetSteamID}", out DateTime sentAt) && DateTime.UtcNow - sentAt < TimeSpan.FromHours(Config.PartnerCooldownHours);
 
@@ -136,6 +167,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				PartnerSteamID = target.SteamID,
 				PartnerName = target.Name,
 				IsListing = target.Name.StartsWith("listing:", StringComparison.Ordinal),
+				ScanID = CurrentScanId,
 				SentAt = DateTime.UtcNow,
 				GivenAssetIDs = give.Select(asset => asset.AssetID).ToList(),
 				ReceivedAssetIDs = receive.Select(asset => asset.AssetID).ToList(),
@@ -191,7 +223,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 						remaining.Remove(tracked);
 						break;
 					case ETradeOfferState.Declined:
-						HandleDecline(tracked);
+						if (tracked.IsListing) {
+							RecordStrike(tracked.PartnerSteamID, tracked.PartnerName, tracked.ScanID);
+						}
+
 						remaining.Remove(tracked);
 						break;
 					case ETradeOfferState.Canceled:
@@ -227,20 +262,33 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
-	private void HandleDecline(TrackedOffer tracked) {
-		if (!tracked.IsListing || !Config.AutoBlacklistEnabled) {
+	private void RecordStrike(ulong partnerSteamID, string partnerName, string scanID) {
+		if (!Config.AutoBlacklistEnabled || string.IsNullOrEmpty(scanID)) {
 			return;
 		}
 
-		int count = AutoBlacklist.AddOrUpdate(tracked.PartnerSteamID, 1, (_, current) => current + 1);
-		if (count < Config.DeclineThreshold) {
-			ASF.ArchiLogger.LogGenericWarning($"[{Name}] {tracked.PartnerName} declined offer {tracked.OfferID} ({count}/{Config.DeclineThreshold}).");
+		BlacklistEntry entry = AutoBlacklist.GetOrAdd(partnerSteamID, _ => new BlacklistEntry());
+
+		// One strike per partner per scan, so a batch of failed offers in the same scan counts once.
+		if (string.Equals(entry.LastStrikeScan, scanID, StringComparison.Ordinal)) {
+			return;
+		}
+
+		entry.LastStrikeScan = scanID;
+		entry.Count++;
+
+		if (entry.BlacklistedAt != default) {
+			return;
+		}
+
+		if (entry.Count < Config.DeclineThreshold) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] {partnerName} failed in scan {scanID} ({entry.Count}/{Config.DeclineThreshold}).");
 
 			return;
 		}
 
-		AutoBlacklist.TryAdd(tracked.PartnerSteamID, count);
-		ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {tracked.PartnerName} ({tracked.PartnerSteamID}) after {count} declined offers.");
+		entry.BlacklistedAt = DateTime.UtcNow;
+		ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {partnerName} ({partnerSteamID}) after {entry.Count} failed scans.");
 		SaveBotState(StateBot);
 	}
 
@@ -322,6 +370,19 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 	private static string JsonIDs(IEnumerable<ulong> ids) => "[" + string.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture))) + "]";
 
+	private static string SerializeBlacklist() {
+		var entries = new List<string>();
+
+		foreach ((ulong steamID, BlacklistEntry entry) in AutoBlacklist) {
+			entries.Add("{\"SteamID\":" + steamID.ToString(CultureInfo.InvariantCulture)
+				+ ",\"Count\":" + entry.Count.ToString(CultureInfo.InvariantCulture)
+				+ ",\"LastStrikeScan\":" + JsonString(entry.LastStrikeScan)
+				+ ",\"BlacklistedAt\":" + JsonString(entry.BlacklistedAt == default ? "" : entry.BlacklistedAt.ToString("O", CultureInfo.InvariantCulture)) + "}");
+		}
+
+		return "[" + string.Join(",", entries) + "]";
+	}
+
 	private void SaveBotState(Bot? bot) {
 		if (bot == null) {
 			return;
@@ -341,6 +402,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					.Append(",\"PartnerSteamID\":").Append(offer.PartnerSteamID.ToString(CultureInfo.InvariantCulture))
 					.Append(",\"PartnerName\":").Append(JsonString(offer.PartnerName))
 					.Append(",\"IsListing\":").Append(offer.IsListing ? "true" : "false")
+					.Append(",\"ScanID\":").Append(JsonString(offer.ScanID))
 					.Append(",\"SentAt\":").Append(JsonString(offer.SentAt.ToString("O", CultureInfo.InvariantCulture)))
 					.Append(",\"GivenAssetIDs\":").Append(JsonIDs(offer.GivenAssetIDs))
 					.Append(",\"ReceivedAssetIDs\":").Append(JsonIDs(offer.ReceivedAssetIDs))
@@ -350,13 +412,19 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			offers.Append(']');
 
 			bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, JsonDocument.Parse(offers.ToString()).RootElement.Clone());
-			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(JsonIDs(AutoBlacklist.Keys)).RootElement.Clone());
+			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(SerializeBlacklist()).RootElement.Clone());
 		} catch (Exception e) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
 		}
 	}
 
 	private sealed record CachedInventory(DateTime At, List<Asset> Cards);
+
+	private sealed class BlacklistEntry {
+		public int Count { get; set; }
+		public string LastStrikeScan { get; set; } = "";
+		public DateTime BlacklistedAt { get; set; }
+	}
 
 	private sealed class TrackedOffer {
 		[JsonPropertyName("OfferID")]
@@ -370,6 +438,9 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 		[JsonPropertyName("IsListing")]
 		public bool IsListing { get; set; }
+
+		[JsonPropertyName("ScanID")]
+		public string ScanID { get; set; } = "";
 
 		[JsonPropertyName("SentAt")]
 		public DateTime SentAt { get; set; }
