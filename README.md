@@ -2,7 +2,7 @@
 
 An ArchiSteamFarm 7.x plugin that finds 1:1 trading-card matches and sends the offers automatically. It adds per-bot scheduling, throttling, cancellation and a dry run. It was inspired by the patched ASF-STM userscript.
 
-The project targets ASF 7.0.0.11 and .NET 11.
+The project targets ASF 7.0.0.11 and .NET 11. It supports both the generic and Windows OS-specific ASF variants. The Windows variant is trimmed by ASF, so this plugin avoids APIs that trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly.
 
 ## Read this first
 
