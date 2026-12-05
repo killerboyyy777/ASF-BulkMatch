@@ -36,7 +36,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 5, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 6, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -124,7 +124,11 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		try {
 			TimeSpan interval = TimeSpan.FromMinutes(entry.IntervalMinutes);
 
-			if (!entry.RunImmediately) {
+			if (entry.RunImmediately) {
+				for (byte attempt = 0; attempt < 20 && !bot.IsConnectedAndLoggedOn && !entry.Cts.IsCancellationRequested; attempt++) {
+					await Task.Delay(TimeSpan.FromSeconds(30), entry.Cts.Token).ConfigureAwait(false);
+				}
+			} else {
 				await Task.Delay(interval, entry.Cts.Token).ConfigureAwait(false);
 			}
 

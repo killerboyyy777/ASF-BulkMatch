@@ -7,7 +7,7 @@
 		<LangVersion>latest</LangVersion>
 		<AssemblyName>ASF-BulkMatch</AssemblyName>
 		<RootNamespace>ASFBulkMatch</RootNamespace>
-		<Version>1.4.5.0</Version>
+		<Version>1.4.6.0</Version>
 	</PropertyGroup>
 
 	<ItemGroup>
