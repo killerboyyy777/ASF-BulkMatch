@@ -33,9 +33,9 @@ Global map in `ASF.json`:
   "ASFBulkMatch": {
     "AutoIntervalMinutes": 30,
     "AutoBots": {
-      "farmer1": { "IntervalMinutes": 20 },
-      "GEM": { "DryRun": true },
-      "killaboi": true
+      "MainBot": { "IntervalMinutes": 20 },
+      "TradeBot": { "DryRun": true },
+      "AltBot": true
     }
   }
 }
@@ -181,7 +181,7 @@ Inventories are cached by SteamID and reused within `InventoryCacheMinutes`, so 
 
 ## Installation
 
-1. Copy `bin/Release/net11.0/ASF-BulkMatch.dll` into `C:\ASF\core\plugins\ASFBulkMatch\`.
+1. Copy `bin/Release/net11.0/ASF-BulkMatch.dll` into `plugins/ASFBulkMatch/` under your ASF installation.
 2. Restart ASF.
 3. Look for `ASF BulkMatch loaded` in the startup log.
 
@@ -190,7 +190,7 @@ Do not leave loose DLLs directly in `plugins\`. ASF scans subfolders for assembl
 ## Building
 
 ```powershell
-& "C:\Users\Jona\.dotnet\dotnet.exe" build ASF-BulkMatch.csproj -c Release
+dotnet build ASF-BulkMatch.csproj -c Release
 ```
 
 The project targets `net11.0`. It uses compile-only references to `ArchiSteamFarm.dll` and `SteamKit2.dll` from the generic 7.0.0.11 release. Run `tools/fetch-refs.ps1` first to fetch them. Rebuild when you upgrade ASF, since V7 plugins do not work with V6.
