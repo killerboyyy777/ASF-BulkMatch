@@ -5,3 +5,5 @@ obj/
 *.suo
 ref/*.dll
 *.zip
+/ASF-BulkMatch.dll
+/SHA512SUMS
