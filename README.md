@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact assembly version, for example `1.4.4.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
+Releases must be tagged with the exact assembly version, for example `1.4.5.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. The release workflow builds that asset when you push a tag.
 
 ## Commands
 
@@ -168,6 +168,8 @@ Scans and sends run one at a time. Automated cycles cannot overlap with manual r
 ## Offer lifecycle and inventory cache
 
 Every sent offer is recorded with its partner, timestamp and asset IDs in the bot's `BotDatabase`. A background monitor checks those records against `ArchiWebHandler.GetTradeOffers`.
+
+**Mobile confirmation.** When Steam requires a 2FA confirmation for a sent offer, the plugin calls `HandleTwoFactorAuthenticationConfirmations` for those offer IDs. The offer monitor also retries confirmations for tracked offers that are still active, so offers sent before an upgrade can be confirmed too.
 
 **Accepted.** The cached inventory of both sides changes. You lose the cards you gave and gain the cards you received. Incoming trades accepted by ASF update the same cache through `IBotTradeOfferResults`.
 

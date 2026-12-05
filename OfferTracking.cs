@@ -91,6 +91,20 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		_ = Task.Run(() => OfferMonitor(OfferMonitorCts.Token), CancellationToken.None);
 	}
 
+	internal async Task ConfirmMobileOffers(Bot bot, IReadOnlyCollection<ulong>? mobileOfferIDs, CancellationToken cancellationToken) {
+		if (mobileOfferIDs == null || mobileOfferIDs.Count == 0) {
+			return;
+		}
+
+		(bool Success, IReadOnlyCollection<Confirmation>? HandledConfirmations, string Message) result = await bot.Actions.HandleTwoFactorAuthenticationConfirmations(true, EMobileConfirmationType.Trade, mobileOfferIDs, true, cancellationToken).ConfigureAwait(false);
+
+		if (result.Success) {
+			ASF.ArchiLogger.LogGenericInfo($"[{Name}] Confirmed {result.HandledConfirmations?.Count ?? 0} mobile trade confirmation(s) for {bot.BotName}.");
+		} else {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not confirm mobile trades for {bot.BotName}: {result.Message}");
+		}
+	}
+
 	internal bool IsBlacklisted(ulong steamID) => Config.Blacklist.Contains(steamID) || AutoBlacklist.ContainsKey(steamID);
 
 	internal bool IsPartnerCoolingDown(ulong sourceSteamID, ulong targetSteamID) => RecentPartners.TryGetValue($"{sourceSteamID}:{targetSteamID}", out DateTime sentAt) && DateTime.UtcNow - sentAt < TimeSpan.FromHours(Config.PartnerCooldownHours);
@@ -192,6 +206,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 						break;
 				}
+			}
+
+			if (remaining.Count > 0) {
+				await ConfirmMobileOffers(bot, remaining.Select(offer => offer.OfferID).ToList(), cancellationToken).ConfigureAwait(false);
 			}
 
 			if (remaining.Count != offers.Count) {
