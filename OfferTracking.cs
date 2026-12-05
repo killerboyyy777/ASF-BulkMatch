@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -39,10 +41,27 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		try {
 			JsonElement stored = bot.BotDatabase.LoadFromJsonStorage(OffersStorageKey);
 			if (stored.ValueKind == JsonValueKind.Array) {
-				List<TrackedOffer>? offers = JsonSerializer.Deserialize<List<TrackedOffer>>(stored.GetRawText());
-				if (offers != null) {
-					TrackedOffers[bot.BotName] = offers;
+				var offers = new List<TrackedOffer>();
+
+				foreach (JsonElement item in stored.EnumerateArray()) {
+					if (!item.TryGetProperty("OfferID", out JsonElement idElement) || !idElement.TryGetUInt64(out ulong offerID)) {
+						continue;
+					}
+
+					DateTime.TryParse(item.TryGetProperty("SentAt", out JsonElement time) ? time.GetString() : null, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime sentAt);
+
+					offers.Add(new TrackedOffer {
+						OfferID = offerID,
+						PartnerSteamID = ReadUInt64(item, "PartnerSteamID"),
+						PartnerName = item.TryGetProperty("PartnerName", out JsonElement name) ? name.GetString() ?? "" : "",
+						IsListing = item.TryGetProperty("IsListing", out JsonElement listing) && listing.ValueKind == JsonValueKind.True,
+						SentAt = sentAt,
+						GivenAssetIDs = ReadIDList(item, "GivenAssetIDs"),
+						ReceivedAssetIDs = ReadIDList(item, "ReceivedAssetIDs"),
+					});
 				}
+
+				TrackedOffers[bot.BotName] = offers;
 			}
 
 			JsonElement blacklist = bot.BotDatabase.LoadFromJsonStorage(BlacklistStorageKey);
@@ -206,14 +225,97 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
+	private static ulong ReadUInt64(JsonElement parent, string name) => parent.TryGetProperty(name, out JsonElement value) && value.TryGetUInt64(out ulong result) ? result : 0;
+
+	private static List<ulong> ReadIDList(JsonElement parent, string name) {
+		var result = new List<ulong>();
+		if (parent.TryGetProperty(name, out JsonElement array) && array.ValueKind == JsonValueKind.Array) {
+			foreach (JsonElement item in array.EnumerateArray()) {
+				if (item.TryGetUInt64(out ulong value)) {
+					result.Add(value);
+				}
+			}
+		}
+
+		return result;
+	}
+
+	private static string JsonString(string? value) {
+		if (value == null) {
+			return "null";
+		}
+
+		var result = new StringBuilder("\"");
+		foreach (char character in value) {
+			switch (character) {
+				case '"':
+					result.Append("\\\"");
+					break;
+				case '\\':
+					result.Append("\\\\");
+					break;
+				case '\b':
+					result.Append("\\b");
+					break;
+				case '\f':
+					result.Append("\\f");
+					break;
+				case '\n':
+					result.Append("\\n");
+					break;
+				case '\r':
+					result.Append("\\r");
+					break;
+				case '\t':
+					result.Append("\\t");
+					break;
+				default:
+					if (character < 0x20) {
+						result.Append("\\u").Append(((int) character).ToString("x4", CultureInfo.InvariantCulture));
+					} else {
+						result.Append(character);
+					}
+
+					break;
+			}
+		}
+
+		result.Append('"');
+
+		return result.ToString();
+	}
+
+	private static string JsonIDs(IEnumerable<ulong> ids) => "[" + string.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture))) + "]";
+
 	private void SaveBotState(Bot? bot) {
 		if (bot == null) {
 			return;
 		}
 
 		try {
-			bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, TrackedOffers.GetValueOrDefault(bot.BotName) ?? new List<TrackedOffer>());
-			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, AutoBlacklist.Keys.ToList());
+			var offers = new StringBuilder("[");
+			bool first = true;
+
+			foreach (TrackedOffer offer in TrackedOffers.GetValueOrDefault(bot.BotName) ?? new List<TrackedOffer>()) {
+				if (!first) {
+					offers.Append(',');
+				}
+
+				first = false;
+				offers.Append("{\"OfferID\":").Append(offer.OfferID.ToString(CultureInfo.InvariantCulture))
+					.Append(",\"PartnerSteamID\":").Append(offer.PartnerSteamID.ToString(CultureInfo.InvariantCulture))
+					.Append(",\"PartnerName\":").Append(JsonString(offer.PartnerName))
+					.Append(",\"IsListing\":").Append(offer.IsListing ? "true" : "false")
+					.Append(",\"SentAt\":").Append(JsonString(offer.SentAt.ToString("O", CultureInfo.InvariantCulture)))
+					.Append(",\"GivenAssetIDs\":").Append(JsonIDs(offer.GivenAssetIDs))
+					.Append(",\"ReceivedAssetIDs\":").Append(JsonIDs(offer.ReceivedAssetIDs))
+					.Append('}');
+			}
+
+			offers.Append(']');
+
+			bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, JsonDocument.Parse(offers.ToString()).RootElement.Clone());
+			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(JsonIDs(AutoBlacklist.Keys)).RootElement.Clone());
 		} catch (Exception e) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
 		}
