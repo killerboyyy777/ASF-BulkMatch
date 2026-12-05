@@ -105,6 +105,14 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
+	internal void RecordListingFailure(ulong partnerSteamID, string partnerName) {
+		if (!Config.AutoBlacklistEnabled || !partnerName.StartsWith("listing:", StringComparison.Ordinal)) {
+			return;
+		}
+
+		HandleDecline(new TrackedOffer { PartnerSteamID = partnerSteamID, PartnerName = partnerName, IsListing = true });
+	}
+
 	internal bool IsBlacklisted(ulong steamID) => Config.Blacklist.Contains(steamID) || AutoBlacklist.ContainsKey(steamID);
 
 	internal bool IsPartnerCoolingDown(ulong sourceSteamID, ulong targetSteamID) => RecentPartners.TryGetValue($"{sourceSteamID}:{targetSteamID}", out DateTime sentAt) && DateTime.UtcNow - sentAt < TimeSpan.FromHours(Config.PartnerCooldownHours);

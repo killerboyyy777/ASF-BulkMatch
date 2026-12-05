@@ -36,7 +36,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 6, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 4, 7, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -423,6 +423,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						ASF.ArchiLogger.LogGenericInfo($"[{Name}] Sent {trade.Give.Count} card(s) from {trade.Source.BotName} to {trade.Target.Name}.");
 					} else {
 						failed++;
+						RecordListingFailure(trade.Target.SteamID, trade.Target.Name);
 						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Failed {trade.Source.BotName} -> {trade.Target.Name}.");
 					}
 				} else {
