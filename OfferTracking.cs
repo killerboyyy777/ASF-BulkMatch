@@ -25,7 +25,9 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private static readonly ConcurrentDictionary<ulong, BlacklistEntry> AutoBlacklist = new();
 	private static readonly ConcurrentDictionary<string, DateTime> RecentPartners = new();
 	private static readonly ConcurrentDictionary<ulong, CachedInventory> Inventories = new();
-	private static Bot? StateBot;
+	private static readonly object TrackedOffersLock = new();
+	private static readonly object BlacklistLock = new();
+	private static readonly object InventoriesLock = new();
 	private static CancellationTokenSource? OfferMonitorCts;
 
 	public Task OnBotTradeOfferResults(Bot bot, IReadOnlyCollection<ParseTradeResult> tradeResults, CancellationToken cancellationToken = default) {
@@ -37,8 +39,6 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	}
 
 	internal void LoadBotState(Bot bot) {
-		StateBot ??= bot;
-
 		try {
 			JsonElement stored = bot.BotDatabase.LoadFromJsonStorage(OffersStorageKey);
 			if (stored.ValueKind == JsonValueKind.Array) {
@@ -56,6 +56,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 						PartnerSteamID = ReadUInt64(item, "PartnerSteamID"),
 						PartnerName = item.TryGetProperty("PartnerName", out JsonElement name) ? name.GetString() ?? "" : "",
 						IsListing = item.TryGetProperty("IsListing", out JsonElement listing) && listing.ValueKind == JsonValueKind.True,
+						IsMobile = item.TryGetProperty("IsMobile", out JsonElement mobile) && mobile.ValueKind == JsonValueKind.True,
 						ScanID = item.TryGetProperty("ScanID", out JsonElement scan) ? scan.GetString() ?? "" : "",
 						SentAt = sentAt,
 						GivenAssetIDs = ReadIDList(item, "GivenAssetIDs"),
@@ -63,11 +64,22 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					});
 				}
 
+				lock (TrackedOffersLock) {
+					if (!TrackedOffers.TryGetValue(bot.BotName, out List<TrackedOffer>? existing)) {
+						TrackedOffers[bot.BotName] = offers;
+					} else {
+						HashSet<ulong> known = existing.Select(offer => offer.OfferID).ToHashSet();
+						foreach (TrackedOffer offer in offers) {
+							if (known.Add(offer.OfferID)) {
+								existing.Add(offer);
+							}
+						}
+					}
+				}
+
 				foreach (TrackedOffer offer in offers) {
 					RecentPartners[$"{bot.SteamID}:{offer.PartnerSteamID}"] = offer.SentAt;
 				}
-
-				TrackedOffers[bot.BotName] = offers;
 			}
 
 			JsonElement blacklist = bot.BotDatabase.LoadFromJsonStorage(BlacklistStorageKey);
@@ -81,18 +93,24 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 						DateTime.TryParse(entry.TryGetProperty("BlacklistedAt", out JsonElement blacklistedAt) ? blacklistedAt.GetString() : null, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime whenBlacklisted);
 
-						AutoBlacklist.TryAdd(steamID, new BlacklistEntry {
+						MergeBlacklistEntry(steamID, new BlacklistEntry {
 							Count = entry.TryGetProperty("Count", out JsonElement count) && count.TryGetInt32(out int value) ? value : 0,
 							LastStrikeScan = entry.TryGetProperty("LastStrikeScan", out JsonElement scan) ? scan.GetString() ?? "" : "",
 							BlacklistedAt = whenBlacklisted,
 						});
 					} else if (entry.TryGetUInt64(out ulong legacyID)) {
-						AutoBlacklist.TryAdd(legacyID, new BlacklistEntry { Count = Config.DeclineThreshold, BlacklistedAt = DateTime.UtcNow });
+						MergeBlacklistEntry(legacyID, new BlacklistEntry { Count = Config.DeclineThreshold, BlacklistedAt = DateTime.UtcNow });
 					}
 				}
 			}
 		} catch (Exception e) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not load tracked offers for {bot.BotName}: {e.Message}");
+		}
+	}
+
+	internal static int GetTrackedOfferCount() {
+		lock (TrackedOffersLock) {
+			return TrackedOffers.Values.Sum(offers => offers.Count);
 		}
 	}
 
@@ -132,53 +150,41 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			return true;
 		}
 
-		if (!AutoBlacklist.TryGetValue(steamID, out BlacklistEntry? entry) || entry.BlacklistedAt == default) {
-			return false;
-		}
+		lock (BlacklistLock) {
+			if (!AutoBlacklist.TryGetValue(steamID, out BlacklistEntry? entry) || entry.BlacklistedAt == default) {
+				return false;
+			}
 
-		if (Config.AutoBlacklistExpireHours > 0 && DateTime.UtcNow - entry.BlacklistedAt > TimeSpan.FromHours(Config.AutoBlacklistExpireHours)) {
+			if (Config.AutoBlacklistExpireHours <= 0 || DateTime.UtcNow - entry.BlacklistedAt <= TimeSpan.FromHours(Config.AutoBlacklistExpireHours)) {
+				return true;
+			}
+
 			AutoBlacklist.TryRemove(steamID, out _);
-			SaveBotState(StateBot);
-
-			return false;
 		}
 
-		return true;
+		SaveBlacklist();
+
+		return false;
 	}
 
 	internal bool IsPartnerCoolingDown(ulong sourceSteamID, ulong targetSteamID) => RecentPartners.TryGetValue($"{sourceSteamID}:{targetSteamID}", out DateTime sentAt) && DateTime.UtcNow - sentAt < TimeSpan.FromHours(Config.PartnerCooldownHours);
 
 	internal void MarkPartnerSent(ulong sourceSteamID, ulong targetSteamID) => RecentPartners[$"{sourceSteamID}:{targetSteamID}"] = DateTime.UtcNow;
 
-	internal List<Asset>? GetCachedInventory(ulong steamID) => Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(Config.InventoryCacheMinutes) ? cached.Cards : null;
-
-	internal void CacheInventory(ulong steamID, List<Asset> cards) => Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
-
-	private void TrackSentOffer(Bot source, MatchTarget target, List<Asset> give, List<Asset> receive, HashSet<ulong>? offerIDs) {
-		if (offerIDs == null || offerIDs.Count == 0) {
-			return;
+	internal List<Asset>? GetCachedInventory(ulong steamID) {
+		lock (InventoriesLock) {
+			return Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(Config.InventoryCacheMinutes) ? cached.Cards : null;
 		}
+	}
 
-		List<TrackedOffer> offers = TrackedOffers.GetOrAdd(source.BotName, _ => new List<TrackedOffer>());
-
-		foreach (ulong offerID in offerIDs) {
-			offers.Add(new TrackedOffer {
-				OfferID = offerID,
-				PartnerSteamID = target.SteamID,
-				PartnerName = target.Name,
-				IsListing = target.Name.StartsWith("listing:", StringComparison.Ordinal),
-				ScanID = CurrentScanId,
-				SentAt = DateTime.UtcNow,
-				GivenAssetIDs = give.Select(asset => asset.AssetID).ToList(),
-				ReceivedAssetIDs = receive.Select(asset => asset.AssetID).ToList(),
-			});
+	internal void CacheInventory(ulong steamID, List<Asset> cards) {
+		lock (InventoriesLock) {
+			Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
 		}
-
-		SaveBotState(source);
 	}
 
 	internal async Task<(int Slots, HashSet<ulong> Partners)> GetOfferCapacity(Bot bot, CancellationToken cancellationToken) {
-		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, true, true, false, cancellationToken).ConfigureAwait(false);
+		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(null, true, true, false, cancellationToken).ConfigureAwait(false);
 		List<TradeOffer> active = offers?.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow).ToList() ?? new List<TradeOffer>();
 
 		return (Math.Max(0, Config.MaxActiveOffers - active.Count), active.Select(offer => offer.OtherSteamID64).ToHashSet());
@@ -187,6 +193,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private async Task OfferMonitor(CancellationToken cancellationToken) {
 		while (!cancellationToken.IsCancellationRequested) {
 			try {
+				PruneCaches();
 				await Task.Delay(TimeSpan.FromMinutes(Config.OfferCheckIntervalMinutes), cancellationToken).ConfigureAwait(false);
 				await ReconcileOffers(cancellationToken).ConfigureAwait(false);
 			} catch (OperationCanceledException) {
@@ -197,37 +204,59 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
+	private void PruneCaches() {
+		foreach (string key in RecentPartners.Keys.ToList()) {
+			if (RecentPartners.TryGetValue(key, out DateTime sentAt) && DateTime.UtcNow - sentAt > TimeSpan.FromHours(Config.PartnerCooldownHours)) {
+				RecentPartners.TryRemove(key, out _);
+			}
+		}
+
+		lock (InventoriesLock) {
+			foreach (ulong steamID in Inventories.Keys.ToList()) {
+				if (Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At > TimeSpan.FromMinutes(Config.InventoryCacheMinutes)) {
+					Inventories.TryRemove(steamID, out _);
+				}
+			}
+		}
+	}
+
 	private async Task ReconcileOffers(CancellationToken cancellationToken) {
-		foreach ((string botName, List<TrackedOffer> offers) in TrackedOffers) {
+		foreach (string botName in GetTrackedBotNames()) {
 			Bot? bot = Bot.BotsReadOnly?.Values.FirstOrDefault(candidate => candidate.BotName == botName);
-			if (bot == null || offers.Count == 0) {
+			List<TrackedOffer> snapshot = GetTrackedOffers(botName);
+
+			if (bot == null || snapshot.Count == 0) {
 				continue;
 			}
 
-			HashSet<TradeOffer>? current = await bot.ArchiWebHandler.GetTradeOffers(false, false, true, true, cancellationToken).ConfigureAwait(false);
+			HashSet<TradeOffer>? current = await bot.ArchiWebHandler.GetTradeOffers(null, false, true, true, cancellationToken).ConfigureAwait(false);
 			if (current == null) {
 				continue;
 			}
 
-			List<TrackedOffer> remaining = new(offers);
+			var removed = new HashSet<ulong>();
 
-			foreach (TrackedOffer tracked in offers) {
+			foreach (TrackedOffer tracked in snapshot) {
 				TradeOffer? offer = current.FirstOrDefault(candidate => candidate.TradeOfferID == tracked.OfferID);
 				if (offer == null) {
+					removed.Add(tracked.OfferID);
+					InvalidateCachedInventory(bot.SteamID);
+
 					continue;
 				}
 
 				switch (offer.State) {
 					case ETradeOfferState.Accepted:
 						ApplyAcceptedTransfer(bot.SteamID, tracked.PartnerSteamID, offer.ItemsToGiveReadOnly, offer.ItemsToReceiveReadOnly);
-						remaining.Remove(tracked);
+						removed.Add(tracked.OfferID);
 						break;
 					case ETradeOfferState.Declined:
 						if (tracked.IsListing) {
 							RecordStrike(tracked.PartnerSteamID, tracked.PartnerName, tracked.ScanID);
 						}
 
-						remaining.Remove(tracked);
+						removed.Add(tracked.OfferID);
+						InvalidateCachedInventory(bot.SteamID);
 						break;
 					case ETradeOfferState.Canceled:
 					case ETradeOfferState.Expired:
@@ -235,7 +264,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					case ETradeOfferState.InvalidItems:
 					case ETradeOfferState.Reverted:
 					case ETradeOfferState.CanceledBySecondFactor:
-						remaining.Remove(tracked);
+						removed.Add(tracked.OfferID);
+						InvalidateCachedInventory(bot.SteamID);
 						break;
 					case ETradeOfferState.Active:
 					case ETradeOfferState.CreatedNeedsConfirmation:
@@ -243,7 +273,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 						if (DateTime.UtcNow - tracked.SentAt > TimeSpan.FromHours(Config.OfferExpiryHours) || IsBlacklisted(tracked.PartnerSteamID)) {
 							if (await bot.ArchiWebHandler.CancelTradeOffer(tracked.OfferID, cancellationToken).ConfigureAwait(false)) {
 								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
-								remaining.Remove(tracked);
+								removed.Add(tracked.OfferID);
+								InvalidateCachedInventory(bot.SteamID);
 							}
 						}
 
@@ -251,12 +282,13 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				}
 			}
 
+			List<TrackedOffer> remaining = snapshot.Where(offer => !removed.Contains(offer.OfferID)).ToList();
 			if (remaining.Count > 0) {
-				await ConfirmMobileOffers(bot, remaining.Select(offer => offer.OfferID).ToList(), cancellationToken).ConfigureAwait(false);
+				await ConfirmMobileOffers(bot, remaining.Where(offer => offer.IsMobile).Select(offer => offer.OfferID).ToList(), cancellationToken).ConfigureAwait(false);
 			}
 
-			if (remaining.Count != offers.Count) {
-				TrackedOffers[botName] = remaining;
+			if (removed.Count > 0) {
+				UpdateTrackedOffers(botName, offers => offers.Where(offer => !removed.Contains(offer.OfferID)).ToList());
 				SaveBotState(bot);
 			}
 		}
@@ -267,45 +299,167 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			return;
 		}
 
-		BlacklistEntry entry = AutoBlacklist.GetOrAdd(partnerSteamID, _ => new BlacklistEntry());
+		bool blacklisted = false;
+		int count;
 
-		// One strike per partner per scan, so a batch of failed offers in the same scan counts once.
-		if (string.Equals(entry.LastStrikeScan, scanID, StringComparison.Ordinal)) {
-			return;
+		lock (BlacklistLock) {
+			BlacklistEntry entry = AutoBlacklist.GetOrAdd(partnerSteamID, _ => new BlacklistEntry());
+
+			// One strike per partner per scan, so a batch of failed offers in the same scan counts once.
+			if (string.Equals(entry.LastStrikeScan, scanID, StringComparison.Ordinal)) {
+				return;
+			}
+
+			entry.LastStrikeScan = scanID;
+			entry.Count++;
+			count = entry.Count;
+
+			if (entry.BlacklistedAt != default) {
+				return;
+			}
+
+			if (count < Config.DeclineThreshold) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] {partnerName} failed in scan {scanID} ({count}/{Config.DeclineThreshold}).");
+
+				return;
+			}
+
+			entry.BlacklistedAt = DateTime.UtcNow;
+			blacklisted = true;
 		}
 
-		entry.LastStrikeScan = scanID;
-		entry.Count++;
-
-		if (entry.BlacklistedAt != default) {
-			return;
+		if (blacklisted) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {partnerName} ({partnerSteamID}) after {count} failed scans.");
+			SaveBlacklist();
 		}
-
-		if (entry.Count < Config.DeclineThreshold) {
-			ASF.ArchiLogger.LogGenericWarning($"[{Name}] {partnerName} failed in scan {scanID} ({entry.Count}/{Config.DeclineThreshold}).");
-
-			return;
-		}
-
-		entry.BlacklistedAt = DateTime.UtcNow;
-		ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {partnerName} ({partnerSteamID}) after {entry.Count} failed scans.");
-		SaveBotState(StateBot);
 	}
 
 	private static void ApplyAcceptedTransfer(ulong sourceSteamID, ulong targetSteamID, IReadOnlyCollection<Asset>? given, IReadOnlyCollection<Asset>? received) {
-		if (given != null && Inventories.TryGetValue(sourceSteamID, out CachedInventory? source)) {
+		if (given != null) {
 			HashSet<ulong> givenIDs = given.Select(asset => asset.AssetID).ToHashSet();
-			source.Cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID));
-			source.Cards.AddRange(received ?? Array.Empty<Asset>());
-			Inventories[sourceSteamID] = new CachedInventory(DateTime.UtcNow, source.Cards);
+			UpdateCachedInventory(sourceSteamID, cards => {
+				cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID));
+				AddAssets(cards, received);
+			});
 		}
 
-		if (targetSteamID != 0 && received != null && Inventories.TryGetValue(targetSteamID, out CachedInventory? target)) {
+		if (targetSteamID != 0 && received != null) {
 			HashSet<ulong> receivedIDs = received.Select(asset => asset.AssetID).ToHashSet();
-			target.Cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID));
-			target.Cards.AddRange(given ?? Array.Empty<Asset>());
-			Inventories[targetSteamID] = new CachedInventory(DateTime.UtcNow, target.Cards);
+			UpdateCachedInventory(targetSteamID, cards => {
+				cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID));
+				AddAssets(cards, given);
+			});
 		}
+	}
+
+	private static void UpdateCachedInventory(ulong steamID, Action<List<Asset>> update) {
+		lock (InventoriesLock) {
+			if (!Inventories.TryGetValue(steamID, out CachedInventory? cached)) {
+				return;
+			}
+
+			var cards = new List<Asset>(cached.Cards);
+			update(cards);
+			Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
+		}
+	}
+
+	private static void InvalidateCachedInventory(ulong steamID) {
+		lock (InventoriesLock) {
+			Inventories.TryRemove(steamID, out _);
+		}
+	}
+
+	private static void AddAssets(List<Asset> cards, IReadOnlyCollection<Asset>? assets) {
+		if (assets == null) {
+			return;
+		}
+
+		HashSet<ulong> known = cards.Select(asset => asset.AssetID).ToHashSet();
+		foreach (Asset asset in assets) {
+			if (known.Add(asset.AssetID)) {
+				cards.Add(asset);
+			}
+		}
+	}
+
+	private static void MergeBlacklistEntry(ulong steamID, BlacklistEntry incoming) {
+		lock (BlacklistLock) {
+			if (!AutoBlacklist.TryGetValue(steamID, out BlacklistEntry? existing)) {
+				AutoBlacklist[steamID] = incoming;
+
+				return;
+			}
+
+			if (incoming.Count > existing.Count) {
+				existing.Count = incoming.Count;
+			}
+
+			if (existing.LastStrikeScan.Length == 0 && incoming.LastStrikeScan.Length > 0) {
+				existing.LastStrikeScan = incoming.LastStrikeScan;
+			}
+
+			if (incoming.BlacklistedAt != default && (existing.BlacklistedAt == default || incoming.BlacklistedAt < existing.BlacklistedAt)) {
+				existing.BlacklistedAt = incoming.BlacklistedAt;
+			}
+		}
+	}
+
+	private static BlacklistEntry CloneBlacklistEntry(BlacklistEntry entry) => new() {
+		Count = entry.Count,
+		LastStrikeScan = entry.LastStrikeScan,
+		BlacklistedAt = entry.BlacklistedAt,
+	};
+
+	private static List<TrackedOffer> GetTrackedOffers(string botName) {
+		lock (TrackedOffersLock) {
+			return TrackedOffers.TryGetValue(botName, out List<TrackedOffer>? offers) ? new List<TrackedOffer>(offers) : new List<TrackedOffer>();
+		}
+	}
+
+	private static List<string> GetTrackedBotNames() {
+		lock (TrackedOffersLock) {
+			return TrackedOffers.Keys.ToList();
+		}
+	}
+
+	private static void UpdateTrackedOffers(string botName, Func<List<TrackedOffer>, List<TrackedOffer>> update) {
+		lock (TrackedOffersLock) {
+			List<TrackedOffer> offers = TrackedOffers.GetOrAdd(botName, _ => new List<TrackedOffer>());
+			TrackedOffers[botName] = update(offers);
+		}
+	}
+
+	private void TrackSentOffer(Bot source, MatchTarget target, List<Asset> give, List<Asset> receive, HashSet<ulong>? offerIDs, HashSet<ulong>? mobileOfferIDs) {
+		if (offerIDs == null || offerIDs.Count == 0) {
+			return;
+		}
+
+		var added = new List<TrackedOffer>();
+
+		foreach (ulong offerID in offerIDs) {
+			added.Add(new TrackedOffer {
+				OfferID = offerID,
+				PartnerSteamID = target.SteamID,
+				PartnerName = target.Name,
+				IsListing = target.Name.StartsWith("listing:", StringComparison.Ordinal),
+				IsMobile = mobileOfferIDs?.Contains(offerID) ?? false,
+				ScanID = CurrentScanId,
+				SentAt = DateTime.UtcNow,
+				GivenAssetIDs = give.Select(asset => asset.AssetID).ToList(),
+				ReceivedAssetIDs = receive.Select(asset => asset.AssetID).ToList(),
+			});
+		}
+
+		UpdateTrackedOffers(source.BotName, offers => {
+			offers.AddRange(added);
+
+			return offers;
+		});
+
+		HashSet<ulong> givenIDs = give.Select(asset => asset.AssetID).ToHashSet();
+		UpdateCachedInventory(source.SteamID, cards => cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID)));
+		SaveBotState(source);
 	}
 
 	private static ulong ReadUInt64(JsonElement parent, string name) => parent.TryGetProperty(name, out JsonElement value) && value.TryGetUInt64(out ulong result) ? result : 0;
@@ -371,9 +525,14 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private static string JsonIDs(IEnumerable<ulong> ids) => "[" + string.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture))) + "]";
 
 	private static string SerializeBlacklist() {
+		Dictionary<ulong, BlacklistEntry> snapshot;
+		lock (BlacklistLock) {
+			snapshot = AutoBlacklist.ToDictionary(entry => entry.Key, entry => CloneBlacklistEntry(entry.Value));
+		}
+
 		var entries = new List<string>();
 
-		foreach ((ulong steamID, BlacklistEntry entry) in AutoBlacklist) {
+		foreach ((ulong steamID, BlacklistEntry entry) in snapshot) {
 			entries.Add("{\"SteamID\":" + steamID.ToString(CultureInfo.InvariantCulture)
 				+ ",\"Count\":" + entry.Count.ToString(CultureInfo.InvariantCulture)
 				+ ",\"LastStrikeScan\":" + JsonString(entry.LastStrikeScan)
@@ -392,7 +551,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			var offers = new StringBuilder("[");
 			bool first = true;
 
-			foreach (TrackedOffer offer in TrackedOffers.GetValueOrDefault(bot.BotName) ?? new List<TrackedOffer>()) {
+			foreach (TrackedOffer offer in GetTrackedOffers(bot.BotName)) {
 				if (!first) {
 					offers.Append(',');
 				}
@@ -402,6 +561,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					.Append(",\"PartnerSteamID\":").Append(offer.PartnerSteamID.ToString(CultureInfo.InvariantCulture))
 					.Append(",\"PartnerName\":").Append(JsonString(offer.PartnerName))
 					.Append(",\"IsListing\":").Append(offer.IsListing ? "true" : "false")
+					.Append(",\"IsMobile\":").Append(offer.IsMobile ? "true" : "false")
 					.Append(",\"ScanID\":").Append(JsonString(offer.ScanID))
 					.Append(",\"SentAt\":").Append(JsonString(offer.SentAt.ToString("O", CultureInfo.InvariantCulture)))
 					.Append(",\"GivenAssetIDs\":").Append(JsonIDs(offer.GivenAssetIDs))
@@ -415,6 +575,23 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(SerializeBlacklist()).RootElement.Clone());
 		} catch (Exception e) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
+		}
+	}
+
+	private void SaveBlacklist() {
+		try {
+			using JsonDocument document = JsonDocument.Parse(SerializeBlacklist());
+			JsonElement blacklist = document.RootElement.Clone();
+
+			foreach (Bot bot in Bot.BotsReadOnly?.Values ?? Enumerable.Empty<Bot>()) {
+				try {
+					bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, blacklist);
+				} catch (Exception e) {
+					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save the blacklist for {bot.BotName}: {e.Message}");
+				}
+			}
+		} catch (Exception e) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not serialize the blacklist: {e.Message}");
 		}
 	}
 
@@ -438,6 +615,9 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 		[JsonPropertyName("IsListing")]
 		public bool IsListing { get; set; }
+
+		[JsonPropertyName("IsMobile")]
+		public bool IsMobile { get; set; }
 
 		[JsonPropertyName("ScanID")]
 		public string ScanID { get; set; } = "";
