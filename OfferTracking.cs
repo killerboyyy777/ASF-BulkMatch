@@ -20,6 +20,7 @@ namespace ASFBulkMatch;
 internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private const string OffersStorageKey = "ASFBulkMatch-SentOffers";
 	private const string BlacklistStorageKey = "ASFBulkMatch-Blacklist";
+	private static readonly TimeSpan MissingOfferGracePeriod = TimeSpan.FromMinutes(30);
 
 	private static readonly ConcurrentDictionary<string, List<TrackedOffer>> TrackedOffers = new();
 	private static readonly ConcurrentDictionary<ulong, BlacklistEntry> AutoBlacklist = new();
@@ -28,6 +29,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private static readonly object TrackedOffersLock = new();
 	private static readonly object BlacklistLock = new();
 	private static readonly object InventoriesLock = new();
+	private static readonly object StateSaveLock = new();
+	private static readonly object OfferMonitorLock = new();
 	private static CancellationTokenSource? OfferMonitorCts;
 
 	public Task OnBotTradeOfferResults(Bot bot, IReadOnlyCollection<ParseTradeResult> tradeResults, CancellationToken cancellationToken = default) {
@@ -45,19 +48,19 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				var offers = new List<TrackedOffer>();
 
 				foreach (JsonElement item in stored.EnumerateArray()) {
-					if (!item.TryGetProperty("OfferID", out JsonElement idElement) || !idElement.TryGetUInt64(out ulong offerID)) {
+					if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("OfferID", out JsonElement idElement) || !idElement.TryGetUInt64(out ulong offerID) || offerID == 0) {
 						continue;
 					}
 
-					DateTime.TryParse(item.TryGetProperty("SentAt", out JsonElement time) ? time.GetString() : null, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime sentAt);
+					DateTime.TryParse(ReadString(item, "SentAt"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime sentAt);
 
 					offers.Add(new TrackedOffer {
 						OfferID = offerID,
 						PartnerSteamID = ReadUInt64(item, "PartnerSteamID"),
-						PartnerName = item.TryGetProperty("PartnerName", out JsonElement name) ? name.GetString() ?? "" : "",
+						PartnerName = ReadString(item, "PartnerName") ?? "",
 						IsListing = item.TryGetProperty("IsListing", out JsonElement listing) && listing.ValueKind == JsonValueKind.True,
 						IsMobile = item.TryGetProperty("IsMobile", out JsonElement mobile) && mobile.ValueKind == JsonValueKind.True,
-						ScanID = item.TryGetProperty("ScanID", out JsonElement scan) ? scan.GetString() ?? "" : "",
+						ScanID = ReadString(item, "ScanID") ?? "",
 						SentAt = sentAt,
 						GivenAssetIDs = ReadIDList(item, "GivenAssetIDs"),
 						ReceivedAssetIDs = ReadIDList(item, "ReceivedAssetIDs"),
@@ -91,11 +94,11 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 							continue;
 						}
 
-						DateTime.TryParse(entry.TryGetProperty("BlacklistedAt", out JsonElement blacklistedAt) ? blacklistedAt.GetString() : null, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime whenBlacklisted);
+						DateTime.TryParse(ReadString(entry, "BlacklistedAt"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime whenBlacklisted);
 
 						MergeBlacklistEntry(steamID, new BlacklistEntry {
 							Count = entry.TryGetProperty("Count", out JsonElement count) && count.TryGetInt32(out int value) ? value : 0,
-							LastStrikeScan = entry.TryGetProperty("LastStrikeScan", out JsonElement scan) ? scan.GetString() ?? "" : "",
+							LastStrikeScan = ReadString(entry, "LastStrikeScan") ?? "",
 							BlacklistedAt = whenBlacklisted,
 						});
 					} else if (entry.TryGetUInt64(out ulong legacyID)) {
@@ -115,12 +118,17 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	}
 
 	internal void StartOfferMonitor() {
-		if (OfferMonitorCts != null) {
-			return;
+		CancellationToken token;
+		lock (OfferMonitorLock) {
+			if (OfferMonitorCts != null) {
+				return;
+			}
+
+			OfferMonitorCts = new CancellationTokenSource();
+			token = OfferMonitorCts.Token;
 		}
 
-		OfferMonitorCts = new CancellationTokenSource();
-		_ = Task.Run(() => OfferMonitor(OfferMonitorCts.Token), CancellationToken.None);
+		_ = Task.Run(() => OfferMonitor(token), CancellationToken.None);
 	}
 
 	internal async Task ConfirmMobileOffers(Bot bot, IReadOnlyCollection<ulong>? mobileOfferIDs, CancellationToken cancellationToken) {
@@ -132,6 +140,18 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 		if (result.Success) {
 			ASF.ArchiLogger.LogGenericInfo($"[{Name}] Confirmed {result.HandledConfirmations?.Count ?? 0} mobile trade confirmation(s) for {bot.BotName}.");
+
+			var confirmed = mobileOfferIDs.ToHashSet();
+			UpdateTrackedOffers(bot.BotName, offers => {
+				foreach (TrackedOffer offer in offers) {
+					if (confirmed.Contains(offer.OfferID)) {
+						offer.IsMobile = false;
+					}
+				}
+
+				return offers;
+			});
+			SaveBotState(bot);
 		} else {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not confirm mobile trades for {bot.BotName}: {result.Message}");
 		}
@@ -173,9 +193,15 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 	internal List<Asset>? GetCachedInventory(ulong steamID) {
 		lock (InventoriesLock) {
-			return Inventories.TryGetValue(steamID, out CachedInventory? cached) && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(Config.InventoryCacheMinutes) ? cached.Cards : null;
+			if (!Inventories.TryGetValue(steamID, out CachedInventory? cached) || DateTime.UtcNow - cached.At >= TimeSpan.FromMinutes(Config.InventoryCacheMinutes)) {
+				return null;
+			}
+
+			return cached.Cards.Where(IsMatchableAsset).ToList();
 		}
 	}
+
+	private bool IsMatchableAsset(Asset asset) => asset.Tradable && asset.Type is EAssetType.TradingCard or EAssetType.FoilTradingCard && (Config.AppIDs.Count == 0 || Config.AppIDs.Contains(asset.RealAppID));
 
 	internal void CacheInventory(ulong steamID, List<Asset> cards) {
 		lock (InventoriesLock) {
@@ -184,8 +210,14 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	}
 
 	internal async Task<(int Slots, HashSet<ulong> Partners)> GetOfferCapacity(Bot bot, CancellationToken cancellationToken) {
-		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(null, true, true, false, cancellationToken).ConfigureAwait(false);
-		List<TradeOffer> active = offers?.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow).ToList() ?? new List<TradeOffer>();
+		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(null, false, true, false, cancellationToken).ConfigureAwait(false);
+		if (offers == null) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not read sent offers for {bot.BotName}; skipping this bot.");
+
+			return (0, new HashSet<ulong>());
+		}
+
+		List<TradeOffer> active = offers.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow).ToList();
 
 		return (Math.Max(0, Config.MaxActiveOffers - active.Count), active.Select(offer => offer.OtherSteamID64).ToHashSet());
 	}
@@ -239,8 +271,13 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			foreach (TrackedOffer tracked in snapshot) {
 				TradeOffer? offer = current.FirstOrDefault(candidate => candidate.TradeOfferID == tracked.OfferID);
 				if (offer == null) {
+					if (DateTime.UtcNow - tracked.SentAt <= MissingOfferGracePeriod) {
+						continue;
+					}
+
 					removed.Add(tracked.OfferID);
 					InvalidateCachedInventory(bot.SteamID);
+					InvalidateCachedInventory(tracked.PartnerSteamID);
 
 					continue;
 				}
@@ -289,6 +326,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 			if (removed.Count > 0) {
 				UpdateTrackedOffers(botName, offers => offers.Where(offer => !removed.Contains(offer.OfferID)).ToList());
+				foreach (ulong offerID in removed) {
+					SentOffers.TryRemove(offerID, out _);
+				}
+
 				SaveBotState(bot);
 			}
 		}
@@ -300,36 +341,35 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 
 		bool blacklisted = false;
-		int count;
+		bool changed = false;
+		int count = 0;
 
 		lock (BlacklistLock) {
 			BlacklistEntry entry = AutoBlacklist.GetOrAdd(partnerSteamID, _ => new BlacklistEntry());
 
 			// One strike per partner per scan, so a batch of failed offers in the same scan counts once.
-			if (string.Equals(entry.LastStrikeScan, scanID, StringComparison.Ordinal)) {
+			if (string.Equals(entry.LastStrikeScan, scanID, StringComparison.Ordinal) || entry.BlacklistedAt != default) {
 				return;
 			}
 
 			entry.LastStrikeScan = scanID;
 			entry.Count++;
 			count = entry.Count;
-
-			if (entry.BlacklistedAt != default) {
-				return;
-			}
+			changed = true;
 
 			if (count < Config.DeclineThreshold) {
 				ASF.ArchiLogger.LogGenericWarning($"[{Name}] {partnerName} failed in scan {scanID} ({count}/{Config.DeclineThreshold}).");
-
-				return;
+			} else {
+				entry.BlacklistedAt = DateTime.UtcNow;
+				blacklisted = true;
 			}
-
-			entry.BlacklistedAt = DateTime.UtcNow;
-			blacklisted = true;
 		}
 
 		if (blacklisted) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Blacklisting {partnerName} ({partnerSteamID}) after {count} failed scans.");
+		}
+
+		if (changed) {
 			SaveBlacklist();
 		}
 	}
@@ -464,6 +504,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 	private static ulong ReadUInt64(JsonElement parent, string name) => parent.TryGetProperty(name, out JsonElement value) && value.TryGetUInt64(out ulong result) ? result : 0;
 
+	private static string? ReadString(JsonElement parent, string name) => parent.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
 	private static List<ulong> ReadIDList(JsonElement parent, string name) {
 		var result = new List<ulong>();
 		if (parent.TryGetProperty(name, out JsonElement array) && array.ValueKind == JsonValueKind.Array) {
@@ -547,51 +589,55 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			return;
 		}
 
-		try {
-			var offers = new StringBuilder("[");
-			bool first = true;
+		lock (StateSaveLock) {
+			try {
+				var offers = new StringBuilder("[");
+				bool first = true;
 
-			foreach (TrackedOffer offer in GetTrackedOffers(bot.BotName)) {
-				if (!first) {
-					offers.Append(',');
+				foreach (TrackedOffer offer in GetTrackedOffers(bot.BotName)) {
+					if (!first) {
+						offers.Append(',');
+					}
+
+					first = false;
+					offers.Append("{\"OfferID\":").Append(offer.OfferID.ToString(CultureInfo.InvariantCulture))
+						.Append(",\"PartnerSteamID\":").Append(offer.PartnerSteamID.ToString(CultureInfo.InvariantCulture))
+						.Append(",\"PartnerName\":").Append(JsonString(offer.PartnerName))
+						.Append(",\"IsListing\":").Append(offer.IsListing ? "true" : "false")
+						.Append(",\"IsMobile\":").Append(offer.IsMobile ? "true" : "false")
+						.Append(",\"ScanID\":").Append(JsonString(offer.ScanID))
+						.Append(",\"SentAt\":").Append(JsonString(offer.SentAt.ToString("O", CultureInfo.InvariantCulture)))
+						.Append(",\"GivenAssetIDs\":").Append(JsonIDs(offer.GivenAssetIDs))
+						.Append(",\"ReceivedAssetIDs\":").Append(JsonIDs(offer.ReceivedAssetIDs))
+						.Append('}');
 				}
 
-				first = false;
-				offers.Append("{\"OfferID\":").Append(offer.OfferID.ToString(CultureInfo.InvariantCulture))
-					.Append(",\"PartnerSteamID\":").Append(offer.PartnerSteamID.ToString(CultureInfo.InvariantCulture))
-					.Append(",\"PartnerName\":").Append(JsonString(offer.PartnerName))
-					.Append(",\"IsListing\":").Append(offer.IsListing ? "true" : "false")
-					.Append(",\"IsMobile\":").Append(offer.IsMobile ? "true" : "false")
-					.Append(",\"ScanID\":").Append(JsonString(offer.ScanID))
-					.Append(",\"SentAt\":").Append(JsonString(offer.SentAt.ToString("O", CultureInfo.InvariantCulture)))
-					.Append(",\"GivenAssetIDs\":").Append(JsonIDs(offer.GivenAssetIDs))
-					.Append(",\"ReceivedAssetIDs\":").Append(JsonIDs(offer.ReceivedAssetIDs))
-					.Append('}');
+				offers.Append(']');
+
+				bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, JsonDocument.Parse(offers.ToString()).RootElement.Clone());
+				bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(SerializeBlacklist()).RootElement.Clone());
+			} catch (Exception e) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
 			}
-
-			offers.Append(']');
-
-			bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, JsonDocument.Parse(offers.ToString()).RootElement.Clone());
-			bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(SerializeBlacklist()).RootElement.Clone());
-		} catch (Exception e) {
-			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
 		}
 	}
 
 	private void SaveBlacklist() {
-		try {
-			using JsonDocument document = JsonDocument.Parse(SerializeBlacklist());
-			JsonElement blacklist = document.RootElement.Clone();
+		lock (StateSaveLock) {
+			try {
+				using JsonDocument document = JsonDocument.Parse(SerializeBlacklist());
+				JsonElement blacklist = document.RootElement.Clone();
 
-			foreach (Bot bot in Bot.BotsReadOnly?.Values ?? Enumerable.Empty<Bot>()) {
-				try {
-					bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, blacklist);
-				} catch (Exception e) {
-					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save the blacklist for {bot.BotName}: {e.Message}");
+				foreach (Bot bot in Bot.BotsReadOnly?.Values ?? Enumerable.Empty<Bot>()) {
+					try {
+						bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, blacklist);
+					} catch (Exception e) {
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save the blacklist for {bot.BotName}: {e.Message}");
+					}
 				}
+			} catch (Exception e) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not serialize the blacklist: {e.Message}");
 			}
-		} catch (Exception e) {
-			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not serialize the blacklist: {e.Message}");
 		}
 	}
 

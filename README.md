@@ -2,7 +2,7 @@
 
 An ArchiSteamFarm 7.x plugin that finds 1:1 trading-card matches and sends the offers automatically. It adds per-bot scheduling, throttling, cancellation and a dry run. It was inspired by the patched ASF-STM userscript.
 
-The project targets ASF 7.0.0.11 and .NET 11. It is built and tested against the generic ASF variant. The code avoids APIs that OS-specific trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly. Friend enumeration on a trimmed OS-specific build has not been verified.
+The project targets ASF 7.0.0.11 and .NET 11. It is built and tested against the generic ASF variant. The code avoids APIs that OS-specific trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly. Friend enumeration and listing JSON deserialization on a trimmed OS-specific build have not been verified.
 
 ## Read this first
 
@@ -15,10 +15,10 @@ If the official matcher does what you need, use it instead. If ASF has been usef
 | Source | Config | How it works |
 | --- | --- | --- |
 | Your own bots | `MatchOwnBots`, default `true` | Reads each online bot's inventory with `Actions.GetInventory`. |
-| ASF public listing | `MatchListing`, default `true` | Fetches the public `/Api/Listing/Bots` endpoint the userscript uses, then reads each listed bot's Steam inventory with `ArchiWebHandler.GetInventoryAsync`. Respects `MatchableTypes` and `MaxTradeHoldDuration`. |
+| ASF public listing | `MatchListing`, default `true` | Fetches the public `/Api/Listing/Bots` endpoint the userscript uses, then reads each listed bot's Steam inventory with `ArchiWebHandler.GetInventoryAsync`. Respects `MatchableTypes` and `MaxTradeHoldDuration`; listing bots marked `MatchEverything` skip the card-type restriction. |
 | Steam friends | `MatchFriends`, default `false` | Enumerates `Bot.SteamFriends` and reads each friend's inventory. Friends trade without a token. Private inventories are skipped. |
 
-Within a card set for a game, the lowest owned count across card types is the set you keep. Anything above that is surplus. A surplus card from one of your bots is paired with a surplus card of the same game, type and rarity from a target. `Trading.IsFairExchange` checks the pair, then `ArchiWebHandler.SendTradeOffer` sends it with the target's token.
+Within each game, card type and rarity group, the lowest owned count across card classes is the set you keep. Anything above that is surplus. A surplus card from one of your bots is paired with a surplus card of the same game, type and rarity from a target. `Trading.IsFairExchange` checks the pair, then `ArchiWebHandler.SendTradeOffer` sends it with the target's token.
 
 `AppIDs` filters every inventory. `Blacklist` filters own bots, listing bots and friends. The automatic blacklist is written only from listing failures.
 
@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact numeric assembly version, for example `1.5.1.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so an accidental `main` release cannot become GitHub's latest release and break auto-update.
+Releases must be tagged with the exact numeric assembly version, for example `1.5.3.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so an accidental `main` release cannot become GitHub's latest release and break auto-update.
 
 ## Commands
 
@@ -142,7 +142,7 @@ With no bot names, `BULKMATCH` uses every online bot. Run `BULKMATCHDRY` before 
 | `DelayMs` | `5000` | Pause between planned trades. Raise it if Steam rejects offers. |
 | `ScanDelayMs` | `1500` | Pause between listing and friend inventory reads. |
 | `MaxOffers` | `50` | Cap on offers per run. |
-| `MaxCardsPerOffer` | `25` | Cap on cards in one offer, hard cap 255. |
+| `MaxCardsPerOffer` | `25` | Cap on cards in one offer, hard cap 127 so one forced offer stays under Steam's 255-item total limit. |
 | `MaxListingBots` | `50` | How many listing bots to scan. |
 | `MaxTradeHold` | `15` | Skips listing bots whose trade hold exceeds this. |
 | `CacheMinutes` | ignored | Legacy key kept for compatibility. It has no effect; use `InventoryCacheMinutes`. |
@@ -216,7 +216,7 @@ The project targets `net11.0`. It uses compile-only references to `ArchiSteamFar
 
 ## Limitations
 
-Only surplus cards are matched. Complete sets are left alone. One asset per card class is offered, even when a class has several surplus copies. Private friend inventories are skipped. `BULKMATCHCANCEL` reads tracked offers from `BotDatabase`, so it still works after an ASF restart. Friend matching on trimmed OS-specific ASF builds has not been verified. A successful HTTP response from `SendTradeOffer` does not prove that Steam accepted the offer, so check your sent offers.
+Only surplus cards are matched. Complete sets are left alone. Every surplus copy is offered, not just one per card class. Private friend inventories are skipped. `BULKMATCHCANCEL` reads tracked offers from `BotDatabase`, so it still works after an ASF restart. Friend matching on trimmed OS-specific ASF builds has not been verified. A successful HTTP response from `SendTradeOffer` does not prove that Steam accepted the offer, so check your sent offers.
 
 Scanning cost grows with inventory size, and the plugin has much less testing than the official matcher. Prefer the official matcher where it fits your needs.
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Composition;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
@@ -37,7 +38,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 1, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 3, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -97,7 +98,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		BotAutomationConfig? automation = Config.AutoBots.TryGetValue(bot.BotName, out BotAutomationConfig? global) ? global : null;
 
 		if (botConfig is JsonElement element && element.ValueKind == JsonValueKind.Object) {
-			automation = BotAutomationConfig.Parse(element, automation);
+			automation = BotAutomationConfig.Parse(element, automation ?? new BotAutomationConfig(Config.DefaultAutoIntervalMinutes));
 		}
 
 		if (automation == null || !automation.Enabled || automation.IntervalMinutes < 1) {
@@ -114,11 +115,19 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private static void StopAutomation(string botName) {
 		if (Automation.TryRemove(botName, out AutomationEntry? entry)) {
-			entry.Cts.Cancel();
+			try {
+				entry.Cts.Cancel();
+			} catch (ObjectDisposedException) {
+				// The owning loop already disposed it.
+			}
 		}
 
 		if (AutomatedRuns.TryRemove(botName, out CancellationTokenSource? run)) {
-			run.Cancel();
+			try {
+				run.Cancel();
+			} catch (ObjectDisposedException) {
+				// The run already finished.
+			}
 		}
 	}
 
@@ -137,6 +146,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			while (!entry.Cts.IsCancellationRequested) {
 				try {
 					await TriggerAutomated(bot, entry).ConfigureAwait(false);
+				} catch (OperationCanceledException) when (!entry.Cts.IsCancellationRequested) {
+					// BULKMATCHSTOP cancelled this run only; keep the schedule alive.
 				} catch (Exception e) when (e is not OperationCanceledException) {
 					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Automated run for {bot.BotName} failed: {e.Message}");
 				}
@@ -193,9 +204,18 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		}
 
 		if (command is "BULKMATCHSTOP") {
-			ActiveRun?.Cancel();
+			try {
+				ActiveRun?.Cancel();
+			} catch (ObjectDisposedException) {
+				// The run already finished.
+			}
+
 			foreach (CancellationTokenSource run in AutomatedRuns.Values) {
-				run.Cancel();
+				try {
+					run.Cancel();
+				} catch (ObjectDisposedException) {
+					// The run already finished.
+				}
 			}
 
 			return Config.CancelOnStop ? "Stop requested; sent offers will also be cancelled." : "Stop requested at the next offer. Use BULKMATCHCANCEL to cancel what was already sent.";
@@ -267,17 +287,19 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			Bot scanner = sourceCards.Keys.First();
 			int errors = 0;
+			HashSet<ulong> ownSteamIDs = Bot.BotsReadOnly?.Values.Select(bot => bot.SteamID).ToHashSet() ?? new HashSet<ulong>();
 
 			if (Config.MatchListing) {
 				List<ListingBot>? listing = await GetListing(scanner, cancellationToken).ConfigureAwait(false);
 				if (listing == null) {
 					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not fetch the ASF listing; continuing without it.");
 				} else {
-					foreach (ListingBot entry in listing.Take(Config.MaxListingBots)) {
-						cancellationToken.ThrowIfCancellationRequested();
+					IEnumerable<ListingBot> eligible = listing.Where(entry => entry != null && entry.SteamID != 0 && !ownSteamIDs.Contains(entry.SteamID) && !IsBlacklisted(entry.SteamID) && entry.MaxTradeHoldDuration <= Config.MaxTradeHold);
 
-						if (entry.SteamID == 0 || bots.Any(bot => bot.SteamID == entry.SteamID) || IsBlacklisted(entry.SteamID) || entry.MaxTradeHoldDuration > Config.MaxTradeHold) {
-							continue;
+					foreach (ListingBot entry in eligible.Take(Config.MaxListingBots)) {
+						cancellationToken.ThrowIfCancellationRequested();
+						if (errors >= Config.MaxErrors) {
+							break;
 						}
 
 						List<Asset>? foreign = await GetListingInventory(scanner, entry.SteamID, cancellationToken).ConfigureAwait(false);
@@ -292,14 +314,21 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 							continue;
 						}
 
-						var allowed = new HashSet<EAssetType>();
-						foreach (byte type in entry.MatchableTypes ?? new List<byte>()) {
-							if (Enum.IsDefined(typeof(EAssetType), type)) {
-								allowed.Add((EAssetType) type);
+						HashSet<EAssetType>? allowed = null;
+						if (!entry.MatchEverything) {
+							var allowedTypes = new HashSet<EAssetType>();
+							foreach (byte type in entry.MatchableTypes ?? new List<byte>()) {
+								if (Enum.IsDefined(typeof(EAssetType), type)) {
+									allowedTypes.Add((EAssetType) type);
+								}
+							}
+
+							if (allowedTypes.Count > 0) {
+								allowed = allowedTypes;
 							}
 						}
 
-						var target = new MatchTarget($"listing:{entry.Nickname ?? entry.SteamID.ToString()}", entry.SteamID, entry.TradeToken, allowed.Count > 0 ? allowed : null, null);
+						var target = new MatchTarget($"listing:{entry.Nickname ?? entry.SteamID.ToString()}", entry.SteamID, entry.TradeToken, allowed, null, entry.MatchEverything);
 						targets[target] = Surplus(foreign, allowed);
 
 						await Task.Delay(Config.ScanDelayMs, cancellationToken).ConfigureAwait(false);
@@ -310,13 +339,20 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			if (Config.MatchFriends) {
 				foreach (Bot bot in bots) {
 					cancellationToken.ThrowIfCancellationRequested();
+					if (errors >= Config.MaxErrors) {
+						break;
+					}
 
 					if (!bot.IsConnectedAndLoggedOn) {
 						continue;
 					}
 
 					foreach (ulong friendID in GetFriendIDs(bot)) {
-						if (bots.Any(b => b.SteamID == friendID) || IsBlacklisted(friendID)) {
+						if (errors >= Config.MaxErrors) {
+							break;
+						}
+
+						if (ownSteamIDs.Contains(friendID) || IsBlacklisted(friendID)) {
 							continue;
 						}
 
@@ -359,6 +395,10 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			for (int index = 0; index < trades.Count; index++) {
 				cancellationToken.ThrowIfCancellationRequested();
+				if (sent >= Config.MaxOffers) {
+					break;
+				}
+
 				PendingTrade trade = trades[index];
 
 				if (!capacity.TryGetValue(trade.Source, out var sourceCapacity) || exhausted.Contains(trade.Source)) {
@@ -457,21 +497,28 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		}
 
 		int cancelled = 0;
-		var cancelledIDs = new HashSet<ulong>();
 
 		foreach (TrackedOffer offer in offers) {
 			cancellationToken.ThrowIfCancellationRequested();
 
-			if (await bot.ArchiWebHandler.CancelTradeOffer(offer.OfferID, cancellationToken).ConfigureAwait(false)) {
-				cancelled++;
-				cancelledIDs.Add(offer.OfferID);
-				SentOffers.TryRemove(offer.OfferID, out _);
-			}
-		}
+			bool success;
+			try {
+				success = await bot.ArchiWebHandler.CancelTradeOffer(offer.OfferID, cancellationToken).ConfigureAwait(false);
+			} catch (Exception e) when (e is not OperationCanceledException) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not cancel offer {offer.OfferID} for {bot.BotName}: {e.Message}");
 
-		if (cancelledIDs.Count > 0) {
-			UpdateTrackedOffers(bot.BotName, current => current.Where(offer => !cancelledIDs.Contains(offer.OfferID)).ToList());
+				continue;
+			}
+
+			if (!success) {
+				continue;
+			}
+
+			cancelled++;
+			SentOffers.TryRemove(offer.OfferID, out _);
+			UpdateTrackedOffers(bot.BotName, current => current.Where(currentOffer => currentOffer.OfferID != offer.OfferID).ToList());
 			InvalidateCachedInventory(bot.SteamID);
+			InvalidateCachedInventory(offer.PartnerSteamID);
 			SaveBotState(bot);
 		}
 
@@ -641,6 +688,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 		foreach (List<Asset> group in groups.Values) {
 			var counts = new Dictionary<ulong, int>();
+
 			foreach (Asset asset in group) {
 				ulong classID = asset.ClassID;
 				int amount = (int) asset.Amount;
@@ -654,19 +702,29 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				}
 			}
 
-			var taken = new HashSet<ulong>();
-			foreach (Asset asset in group) {
-				ulong classID = asset.ClassID;
-				if (counts[classID] <= minimum || !taken.Add(classID)) {
-					continue;
-				}
+			foreach ((ulong classID, int count) in counts) {
+				int surplus = count - minimum;
 
-				result.Add(asset);
+				foreach (Asset asset in group) {
+					if (surplus <= 0) {
+						break;
+					}
+
+					if (asset.ClassID != classID) {
+						continue;
+					}
+
+					uint take = (uint) Math.Min((int) asset.Amount, surplus);
+					result.Add(take == asset.Amount ? asset : CloneAsset(asset, take));
+					surplus -= (int) take;
+				}
 			}
 		}
 
 		return result;
 	}
+
+	private static Asset CloneAsset(Asset asset, uint amount) => new Asset(asset.AppID, asset.ContextID, asset.ClassID, amount, asset.Description, asset.AssetID, asset.InstanceID);
 
 	private static IEnumerable<PendingTrade> BuildTrades(
 		IReadOnlyDictionary<Bot, List<Asset>> sources,
@@ -674,8 +732,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		PluginConfig config
 	) {
 		var used = new HashSet<Asset>();
-		var usedTargets = new HashSet<ulong>();
-		int produced = 0;
+		var usedTargets = new HashSet<string>();
 
 		foreach ((Bot sourceBot, List<Asset> sourceCards) in sources) {
 			var groups = new Dictionary<string, List<Asset>>();
@@ -691,30 +748,32 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			}
 
 			foreach ((MatchTarget target, List<Asset> targetCards) in targets) {
-				if (target.LocalBot == sourceBot || usedTargets.Contains(target.SteamID)) {
+				string targetKey = sourceBot.SteamID.ToString(CultureInfo.InvariantCulture) + "|" + target.SteamID.ToString(CultureInfo.InvariantCulture);
+				if (target.LocalBot == sourceBot || usedTargets.Contains(targetKey)) {
 					continue;
 				}
 
 				foreach (List<Asset> group in groups.Values) {
-					if (produced >= config.MaxOffers) {
-						yield break;
-					}
-
 					Asset example = group[0];
 					if (target.AllowedTypes != null && !target.AllowedTypes.Contains(example.Type)) {
 						continue;
 					}
 
-					List<Asset> give = group.Where(asset => !used.Contains(asset)).Take(config.MaxCardsPerOffer).ToList();
+					List<Asset> receiveCandidates = targetCards
+						.Where(asset => !used.Contains(asset) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
+						.Take(config.MaxCardsPerOffer)
+						.ToList();
+
+					if (receiveCandidates.Count == 0) {
+						continue;
+					}
+
+					List<Asset> give = group.Where(asset => !used.Contains(asset)).Take(receiveCandidates.Count).ToList();
 					if (give.Count == 0) {
 						continue;
 					}
 
-					List<Asset> receive = targetCards
-						.Where(asset => !used.Contains(asset) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
-						.Take(give.Count)
-						.ToList();
-
+					List<Asset> receive = receiveCandidates.Take(give.Count).ToList();
 					if (receive.Count != give.Count || !Trading.IsFairExchange(give, receive)) {
 						continue;
 					}
@@ -723,9 +782,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						used.Add(asset);
 					}
 
-					usedTargets.Add(target.SteamID);
+					usedTargets.Add(targetKey);
 					yield return new PendingTrade(sourceBot, target, give, receive);
-					produced++;
 				}
 			}
 		}
@@ -733,7 +791,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private sealed record AutomationEntry(CancellationTokenSource Cts, int IntervalMinutes, bool DryRun, bool RunImmediately, Bot Bot, JsonElement? BotConfig);
 
-	private sealed record MatchTarget(string Name, ulong SteamID, string? Token, HashSet<EAssetType>? AllowedTypes, Bot? LocalBot);
+	private sealed record MatchTarget(string Name, ulong SteamID, string? Token, HashSet<EAssetType>? AllowedTypes, Bot? LocalBot, bool MatchEverything = false);
 
 	private sealed record PendingTrade(Bot Source, MatchTarget Target, List<Asset> Give, List<Asset> Receive);
 
@@ -784,7 +842,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				result.Enabled = enabled.GetBoolean();
 			}
 
-			if (element.TryGetProperty("IntervalMinutes", out JsonElement interval) && interval.TryGetInt32(out int minutes) && minutes >= 1) {
+			if (element.TryGetProperty("IntervalMinutes", out JsonElement interval) && interval.TryGetInt32(out int minutes) && minutes is >= 1 and <= 1440) {
 				result.IntervalMinutes = minutes;
 			}
 
@@ -829,22 +887,22 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				CancelOnStop = true;
 			}
 
-			ReadInt(element, "DelayMs", value => DelayMs = value);
-			ReadInt(element, "ScanDelayMs", value => ScanDelayMs = value);
-			ReadInt(element, "MaxOffers", value => MaxOffers = value);
-			ReadInt(element, "MaxCardsPerOffer", value => MaxCardsPerOffer = Math.Min(value, 255));
-			ReadInt(element, "MaxListingBots", value => MaxListingBots = value);
-			ReadInt(element, "MaxTradeHold", value => MaxTradeHold = value);
-			ReadInt(element, "CacheMinutes", value => CacheMinutes = value);
-			ReadInt(element, "MaxErrors", value => MaxErrors = value);
-			ReadInt(element, "OfferCheckIntervalMinutes", value => OfferCheckIntervalMinutes = Math.Max(value, 1));
-			ReadInt(element, "OfferExpiryHours", value => OfferExpiryHours = Math.Max(value, 1));
-			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Max(value, 1));
-			ReadInt(element, "AutoBlacklistExpireHours", value => AutoBlacklistExpireHours = value);
-			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Max(value, 1));
-			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Min(Math.Max(value, 1), 5));
-			ReadInt(element, "PartnerCooldownHours", value => PartnerCooldownHours = Math.Max(value, 1));
-			ReadInt(element, "AutoIntervalMinutes", value => DefaultAutoIntervalMinutes = value);
+			ReadInt(element, "DelayMs", value => DelayMs = Math.Clamp(value, 0, 60_000));
+			ReadInt(element, "ScanDelayMs", value => ScanDelayMs = Math.Clamp(value, 0, 60_000));
+			ReadInt(element, "MaxOffers", value => MaxOffers = Math.Clamp(value, 0, 1000));
+			ReadInt(element, "MaxCardsPerOffer", value => MaxCardsPerOffer = Math.Clamp(value, 1, 127));
+			ReadInt(element, "MaxListingBots", value => MaxListingBots = Math.Clamp(value, 0, 500));
+			ReadInt(element, "MaxTradeHold", value => MaxTradeHold = Math.Clamp(value, 0, 255));
+			ReadInt(element, "CacheMinutes", value => CacheMinutes = Math.Clamp(value, 0, 1440));
+			ReadInt(element, "MaxErrors", value => MaxErrors = Math.Clamp(value, 1, 100));
+			ReadInt(element, "OfferCheckIntervalMinutes", value => OfferCheckIntervalMinutes = Math.Clamp(value, 1, 1440));
+			ReadInt(element, "OfferExpiryHours", value => OfferExpiryHours = Math.Clamp(value, 1, 8760));
+			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Clamp(value, 1, 100));
+			ReadInt(element, "AutoBlacklistExpireHours", value => AutoBlacklistExpireHours = Math.Clamp(value, 0, 8760));
+			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Clamp(value, 1, 1440));
+			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Clamp(value, 1, 5));
+			ReadInt(element, "PartnerCooldownHours", value => PartnerCooldownHours = Math.Clamp(value, 1, 8760));
+			ReadInt(element, "AutoIntervalMinutes", value => DefaultAutoIntervalMinutes = Math.Clamp(value, 1, 1440));
 
 			if (element.TryGetProperty("AutoBlacklist", out JsonElement autoBlacklist) && autoBlacklist.ValueKind is JsonValueKind.True or JsonValueKind.False) {
 				AutoBlacklistEnabled = autoBlacklist.GetBoolean();
