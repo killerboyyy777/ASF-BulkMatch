@@ -304,6 +304,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 						removed.Add(tracked.OfferID);
 						InvalidateCachedInventory(bot.SteamID);
+						InvalidateCachedInventory(tracked.PartnerSteamID);
 						break;
 					case ETradeOfferState.Canceled:
 					case ETradeOfferState.Expired:
@@ -313,6 +314,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					case ETradeOfferState.CanceledBySecondFactor:
 						removed.Add(tracked.OfferID);
 						InvalidateCachedInventory(bot.SteamID);
+						InvalidateCachedInventory(tracked.PartnerSteamID);
 						break;
 					case ETradeOfferState.Active:
 					case ETradeOfferState.CreatedNeedsConfirmation:
@@ -322,6 +324,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
 								removed.Add(tracked.OfferID);
 								InvalidateCachedInventory(bot.SteamID);
+								InvalidateCachedInventory(tracked.PartnerSteamID);
 								break;
 							}
 						}
@@ -533,6 +536,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 		HashSet<ulong> givenIDs = give.Select(asset => asset.AssetID).ToHashSet();
 		UpdateCachedInventory(source.SteamID, cards => cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID)));
+		HashSet<ulong> receivedIDs = receive.Select(asset => asset.AssetID).ToHashSet();
+		UpdateCachedInventory(target.SteamID, cards => cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID)));
 		SaveBotState(source);
 	}
 
