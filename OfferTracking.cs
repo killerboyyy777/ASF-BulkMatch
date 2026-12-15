@@ -307,6 +307,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 						InvalidateCachedInventory(tracked.PartnerSteamID);
 						break;
 					case ETradeOfferState.Canceled:
+					case ETradeOfferState.Countered:
 					case ETradeOfferState.Expired:
 					case ETradeOfferState.Invalid:
 					case ETradeOfferState.InvalidItems:
