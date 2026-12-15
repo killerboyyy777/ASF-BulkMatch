@@ -138,23 +138,31 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 		(bool Success, IReadOnlyCollection<Confirmation>? HandledConfirmations, string Message) result = await bot.Actions.HandleTwoFactorAuthenticationConfirmations(true, EMobileConfirmationType.Trade, mobileOfferIDs, true, cancellationToken).ConfigureAwait(false);
 
+		var confirmed = result.HandledConfirmations?.Select(confirmation => confirmation.CreatorID).ToHashSet() ?? new HashSet<ulong>();
+
 		if (result.Success) {
-			ASF.ArchiLogger.LogGenericInfo($"[{Name}] Confirmed {result.HandledConfirmations?.Count ?? 0} mobile trade confirmation(s) for {bot.BotName}.");
-
-			var confirmed = mobileOfferIDs.ToHashSet();
-			UpdateTrackedOffers(bot.BotName, offers => {
-				foreach (TrackedOffer offer in offers) {
-					if (confirmed.Contains(offer.OfferID)) {
-						offer.IsMobile = false;
-					}
-				}
-
-				return offers;
-			});
-			SaveBotState(bot);
+			confirmed.UnionWith(mobileOfferIDs);
+			ASF.ArchiLogger.LogGenericInfo($"[{Name}] Confirmed {confirmed.Count} mobile trade confirmation(s) for {bot.BotName}.");
+		} else if (confirmed.Count > 0) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Confirmed {confirmed.Count} mobile trade confirmation(s) for {bot.BotName}, but not all: {result.Message}");
 		} else {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not confirm mobile trades for {bot.BotName}: {result.Message}");
 		}
+
+		if (confirmed.Count == 0) {
+			return;
+		}
+
+		UpdateTrackedOffers(bot.BotName, offers => {
+			foreach (TrackedOffer offer in offers) {
+				if (confirmed.Contains(offer.OfferID)) {
+					offer.IsMobile = false;
+				}
+			}
+
+			return offers;
+		});
+		SaveBotState(bot);
 	}
 
 	internal void RecordListingFailure(ulong partnerSteamID, string partnerName, string scanID) {
@@ -267,6 +275,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			}
 
 			var removed = new HashSet<ulong>();
+			var mobileCleared = new HashSet<ulong>();
+			var mobileOffers = new List<ulong>();
 
 			foreach (TrackedOffer tracked in snapshot) {
 				TradeOffer? offer = current.FirstOrDefault(candidate => candidate.TradeOfferID == tracked.OfferID);
@@ -312,6 +322,15 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
 								removed.Add(tracked.OfferID);
 								InvalidateCachedInventory(bot.SteamID);
+								break;
+							}
+						}
+
+						if (tracked.IsMobile) {
+							if (offer.State == ETradeOfferState.CreatedNeedsConfirmation) {
+								mobileOffers.Add(tracked.OfferID);
+							} else {
+								mobileCleared.Add(tracked.OfferID);
 							}
 						}
 
@@ -319,13 +338,28 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				}
 			}
 
-			List<TrackedOffer> remaining = snapshot.Where(offer => !removed.Contains(offer.OfferID)).ToList();
-			if (remaining.Count > 0) {
-				await ConfirmMobileOffers(bot, remaining.Where(offer => offer.IsMobile).Select(offer => offer.OfferID).ToList(), cancellationToken).ConfigureAwait(false);
+			if (mobileOffers.Count > 0) {
+				await ConfirmMobileOffers(bot, mobileOffers, cancellationToken).ConfigureAwait(false);
 			}
 
-			if (removed.Count > 0) {
-				UpdateTrackedOffers(botName, offers => offers.Where(offer => !removed.Contains(offer.OfferID)).ToList());
+			if (removed.Count > 0 || mobileCleared.Count > 0) {
+				UpdateTrackedOffers(botName, offers => {
+					var remainingOffers = new List<TrackedOffer>(offers.Count);
+					foreach (TrackedOffer offer in offers) {
+						if (removed.Contains(offer.OfferID)) {
+							continue;
+						}
+
+						if (mobileCleared.Contains(offer.OfferID)) {
+							offer.IsMobile = false;
+						}
+
+						remainingOffers.Add(offer);
+					}
+
+					return remainingOffers;
+				});
+
 				foreach (ulong offerID in removed) {
 					SentOffers.TryRemove(offerID, out _);
 				}
