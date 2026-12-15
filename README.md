@@ -2,7 +2,7 @@
 
 An ArchiSteamFarm 7.x plugin that finds 1:1 trading-card matches and sends the offers automatically. It adds per-bot scheduling, throttling, cancellation and a dry run. It was inspired by the patched ASF-STM userscript.
 
-The project targets ASF 7.0.0.11 and .NET 11. It is built and tested against the generic ASF variant. The code avoids APIs that OS-specific trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly. Friend enumeration and listing JSON deserialization on a trimmed OS-specific build have not been verified.
+The project targets ASF 7.0.0.12 and .NET 11. It is built and tested against the generic ASF variant. The code avoids APIs that OS-specific trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly. Friend enumeration and listing JSON deserialization on a trimmed OS-specific build have not been verified.
 
 ## Read this first
 
@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact numeric assembly version, for example `1.5.3.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so an accidental `main` release cannot become GitHub's latest release and break auto-update.
+Releases must be tagged with the exact numeric assembly version, for example `1.5.4.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so an accidental `main` release cannot become GitHub's latest release and break auto-update.
 
 ## Commands
 
@@ -212,7 +212,7 @@ Requires the .NET 11 SDK; `dotnet --version` should report 11.x. An older SDK fa
 dotnet build ASF-BulkMatch.csproj -c Release
 ```
 
-The project targets `net11.0`. It uses compile-only references to `ArchiSteamFarm.dll` and `SteamKit2.dll` from the generic 7.0.0.11 release. Run `tools/fetch-refs.ps1` first to fetch them; that step needs network access because the reference DLLs are not committed. Rebuild when you upgrade ASF, since V7 plugins do not work with V6.
+The project targets `net11.0`. It uses compile-only references to `ArchiSteamFarm.dll` and `SteamKit2.dll` from the generic 7.0.0.12 release. Run `tools/fetch-refs.ps1` first to fetch them; that step needs network access because the reference DLLs are not committed. Rebuild when you upgrade ASF, since V7 plugins do not work with V6.
 
 ## Limitations
 

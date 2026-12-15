@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$AsfVersion = '7.0.0.11'
+$AsfVersion = '7.0.0.12'
 $Root = Split-Path -Parent $PSScriptRoot
 $RefDir = Join-Path $Root 'ref'
 $Temp = Join-Path ([System.IO.Path]::GetTempPath()) "asf-generic-$AsfVersion.zip"
