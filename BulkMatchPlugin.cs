@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Composition;
 using System.Globalization;
 using System.Linq;
+using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -38,7 +39,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 4, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 5, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -172,7 +173,9 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			string result = await RunBulkMatch(new[] { bot }, runCts.Token, entry.DryRun).ConfigureAwait(false);
 			bot.ArchiLogger.LogGenericInfo($"[{Name}] automated run: {result}");
 		} finally {
-			AutomatedRuns.TryRemove(bot.BotName, out _);
+			if (AutomatedRuns.TryGetValue(bot.BotName, out CancellationTokenSource? current) && ReferenceEquals(current, runCts)) {
+				AutomatedRuns.TryRemove(bot.BotName, out _);
+			}
 		}
 	}
 
@@ -251,7 +254,14 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	private static Bot ResolveCommandBot(Bot fallback, string[] args) => args.Length > 1 ? Bot.GetBot(args[1]) ?? fallback : fallback;
 
 	private async Task<string> RunBulkMatch(IReadOnlyCollection<Bot> bots, CancellationToken cancellationToken, bool dryRun) {
-		if (!await RunSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false)) {
+		bool acquired;
+		try {
+			acquired = await RunSemaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false);
+		} catch (OperationCanceledException) {
+			return "BULKMATCH stopped by user.";
+		}
+
+		if (!acquired) {
 			return "Another BULKMATCH operation is still finishing.";
 		}
 
@@ -262,6 +272,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			var targets = new Dictionary<MatchTarget, List<Asset>>();
 
 			IReadOnlyCollection<Bot> onlineBots = Bot.BotsReadOnly?.Values.Where(bot => bot.IsConnectedAndLoggedOn).ToList() ?? bots.Where(bot => bot.IsConnectedAndLoggedOn).ToList();
+			HashSet<Bot> sourceBots = bots.Where(bot => bot.IsConnectedAndLoggedOn).ToHashSet();
 
 			foreach (Bot bot in onlineBots) {
 				cancellationToken.ThrowIfCancellationRequested();
@@ -272,7 +283,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				}
 
 				List<Asset> surplus = Surplus(inventory);
-				if (bots.Contains(bot)) {
+				if (sourceBots.Contains(bot)) {
 					sourceCards[bot] = surplus;
 				}
 
@@ -294,7 +305,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				if (listing == null) {
 					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not fetch the ASF listing; continuing without it.");
 				} else {
-					IEnumerable<ListingBot> eligible = listing.Where(entry => entry != null && entry.SteamID != 0 && !ownSteamIDs.Contains(entry.SteamID) && !IsBlacklisted(entry.SteamID) && entry.MaxTradeHoldDuration <= Config.MaxTradeHold);
+					IEnumerable<ListingBot> eligible = listing.Where(entry => entry != null && entry.SteamID != 0 && !ownSteamIDs.Contains(entry.SteamID) && !IsBlacklisted(entry.SteamID) && entry.MaxTradeHoldDuration.HasValue && entry.MaxTradeHoldDuration.Value <= Config.MaxTradeHold);
 
 					foreach (ListingBot entry in eligible.Take(Config.MaxListingBots)) {
 						cancellationToken.ThrowIfCancellationRequested();
@@ -385,6 +396,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			int sent = 0;
 			int failed = 0;
+			int attempted = 0;
 			var capacity = new Dictionary<Bot, (int Slots, HashSet<ulong> Partners)>();
 
 			foreach (Bot source in sourceCards.Keys) {
@@ -395,7 +407,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			for (int index = 0; index < trades.Count; index++) {
 				cancellationToken.ThrowIfCancellationRequested();
-				if (sent >= Config.MaxOffers) {
+				if (attempted >= Config.MaxOffers) {
 					break;
 				}
 
@@ -424,6 +436,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 					continue;
 				}
 
+				attempted++;
 				string? token = await ResolveTradeToken(trade, cancellationToken).ConfigureAwait(false);
 				bool tokenRequired = !trade.Target.Name.StartsWith("friend:", StringComparison.Ordinal);
 
@@ -478,7 +491,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 			return dryRun
 				? $"BULKMATCH dry run: {sent} planned offers passed the same checks as a live run; none sent. See the ASF log for each trade."
-				: $"BULKMATCH finished: {sent} sent, {failed} failed, of {trades.Count} planned offers. {SentOffers.Count} offers tracked for BULKMATCHCANCEL.";
+				: $"BULKMATCH finished: {sent} sent, {failed} failed, of {trades.Count} planned offers. {GetTrackedOfferCount()} offers tracked for BULKMATCHCANCEL.";
 		} catch (OperationCanceledException) {
 			if (!dryRun && Config.CancelOnStop) {
 				await CancelTrackedOffersForSources(sourceCards.Keys, CurrentScanId).ConfigureAwait(false);
@@ -613,6 +626,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				}
 			}
 		} catch (Exception e) when (e is not OperationCanceledException) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Inventory read failed for {steamID} ({e.GetType().Name}): {e.Message}");
+
 			return null;
 		}
 
@@ -623,50 +638,106 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private async Task<List<Asset>?> GetListingInventory(Bot bot, ulong steamID, CancellationToken cancellationToken) => await GetForeignInventory(bot, steamID, cancellationToken).ConfigureAwait(false);
 
-	private static IEnumerable<ulong> GetFriendIDs(Bot bot) {
+	private static List<ulong> GetFriendIDs(Bot bot) {
+		var result = new List<ulong>();
 		if (!bot.IsConnectedAndLoggedOn) {
-			yield break;
-		}
-
-		object friends = bot.SteamFriends;
-		Type type = friends.GetType();
-		MethodInfo? countMethod = type.GetMethods().FirstOrDefault(method => method.Name == "GetFriendCount");
-		MethodInfo? byIndexMethod = type.GetMethods().FirstOrDefault(method => method.Name == "GetFriendByIndex");
-
-		if (countMethod == null || byIndexMethod == null) {
-			yield break;
-		}
-
-		ParameterInfo[] countParameters = countMethod.GetParameters();
-		object?[] countArgs = countParameters.Length == 0
-			? Array.Empty<object?>()
-			: new object?[] { Enum.Parse(countParameters[0].ParameterType, "Immediate") };
-
-		int count = Convert.ToInt32(countMethod.Invoke(friends, countArgs));
-		ParameterInfo[] indexParameters = byIndexMethod.GetParameters();
-		object? immediate = indexParameters.Length > 1 ? Enum.Parse(indexParameters[1].ParameterType, "Immediate") : null;
-
-		for (int i = 0; i < count; i++) {
-			object?[] indexArgs = immediate == null ? new object?[] { i } : new object?[] { i, immediate };
-			object? friend = byIndexMethod.Invoke(friends, indexArgs);
-			MethodInfo? convert = friend?.GetType().GetMethod("ConvertToUInt64", Type.EmptyTypes);
-			if (friend != null && convert != null) {
-				yield return (ulong) convert.Invoke(friend, null)!;
-			}
-		}
-	}
-
-	private async Task<List<ListingBot>?> GetListing(Bot bot, CancellationToken cancellationToken) {
-		if (ASF.WebBrowser == null) {
-			return null;
+			return result;
 		}
 
 		try {
-			var response = await ASF.WebBrowser.UrlGetToJsonObject<ListingResponse>(new Uri(ListingURL), cancellationToken: cancellationToken).ConfigureAwait(false);
+			object friends = bot.SteamFriends;
+			Type type = friends.GetType();
+			MethodInfo? countMethod = type.GetMethods().FirstOrDefault(method => method.Name == "GetFriendCount");
+			MethodInfo? byIndexMethod = type.GetMethods().FirstOrDefault(method => method.Name == "GetFriendByIndex");
 
-			return response?.Content?.Result;
+			if (countMethod == null || byIndexMethod == null) {
+				ASF.ArchiLogger.LogGenericWarning($"[{nameof(BulkMatchPlugin)}] Friend enumeration is unsupported on this ASF build (trimmed SteamKit2); MatchFriends requires generic ASF.");
+
+				return result;
+			}
+
+			ParameterInfo[] countParameters = countMethod.GetParameters();
+			object?[] countArgs = countParameters.Length == 0
+				? Array.Empty<object?>()
+				: new object?[] { Enum.Parse(countParameters[0].ParameterType, "Immediate") };
+
+			int count = Convert.ToInt32(countMethod.Invoke(friends, countArgs));
+			ParameterInfo[] indexParameters = byIndexMethod.GetParameters();
+			object? immediate = indexParameters.Length > 1 ? Enum.Parse(indexParameters[1].ParameterType, "Immediate") : null;
+
+			for (int i = 0; i < count; i++) {
+				object?[] indexArgs = immediate == null ? new object?[] { i } : new object?[] { i, immediate };
+				object? friend = byIndexMethod.Invoke(friends, indexArgs);
+				MethodInfo? convert = friend?.GetType().GetMethod("ConvertToUInt64", Type.EmptyTypes);
+				if (friend != null && convert != null) {
+					result.Add((ulong) convert.Invoke(friend, null)!);
+				}
+			}
+		} catch (Exception e) {
+			ASF.ArchiLogger.LogGenericWarning($"[{nameof(BulkMatchPlugin)}] Friend enumeration failed for {bot.BotName}: {e.GetType().Name}: {e.Message}");
+		}
+
+		return result;
+	}
+
+	private async Task<List<ListingBot>?> GetListing(Bot bot, CancellationToken cancellationToken) {
+		try {
+			using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+			using HttpResponseMessage response = await client.GetAsync(new Uri(ListingURL), cancellationToken).ConfigureAwait(false);
+			if (!response.IsSuccessStatusCode) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Listing fetch returned HTTP {(int) response.StatusCode}.");
+
+				return null;
+			}
+
+			string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+			using JsonDocument document = JsonDocument.Parse(body);
+			if (!document.RootElement.TryGetProperty("Result", out JsonElement result) || result.ValueKind != JsonValueKind.Array) {
+				return null;
+			}
+
+			var bots = new List<ListingBot>();
+
+			foreach (JsonElement item in result.EnumerateArray()) {
+				if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("SteamID", out JsonElement id) || !id.TryGetUInt64(out ulong steamID) || steamID == 0) {
+					continue;
+				}
+
+				var entry = new ListingBot { SteamID = steamID };
+
+				if (item.TryGetProperty("TradeToken", out JsonElement token) && token.ValueKind == JsonValueKind.String) {
+					entry.TradeToken = token.GetString();
+				}
+
+				if (item.TryGetProperty("Nickname", out JsonElement nickname) && nickname.ValueKind == JsonValueKind.String) {
+					entry.Nickname = nickname.GetString();
+				}
+
+				if (item.TryGetProperty("MatchEverything", out JsonElement matchEverything) && matchEverything.ValueKind is JsonValueKind.True or JsonValueKind.False) {
+					entry.MatchEverything = matchEverything.GetBoolean();
+				}
+
+				if (item.TryGetProperty("MaxTradeHoldDuration", out JsonElement hold) && hold.TryGetByte(out byte maxTradeHold)) {
+					entry.MaxTradeHoldDuration = maxTradeHold;
+				}
+
+				if (item.TryGetProperty("MatchableTypes", out JsonElement types) && types.ValueKind == JsonValueKind.Array) {
+					var parsedTypes = new List<byte>();
+					foreach (JsonElement type in types.EnumerateArray()) {
+						if (type.TryGetByte(out byte value)) {
+							parsedTypes.Add(value);
+						}
+					}
+
+					entry.MatchableTypes = parsedTypes;
+				}
+
+				bots.Add(entry);
+			}
+
+			return bots;
 		} catch (Exception e) when (e is not OperationCanceledException) {
-			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Listing fetch failed: {e.Message}");
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Listing fetch failed ({e.GetType().Name}): {e.Message}");
 
 			return null;
 		}
@@ -691,12 +762,12 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		}
 
 		foreach (List<Asset> group in groups.Values) {
-			var counts = new Dictionary<ulong, int>();
+			var counts = new Dictionary<string, int>();
 
 			foreach (Asset asset in group) {
-				ulong classID = asset.ClassID;
+				string classKey = asset.ClassID.ToString(CultureInfo.InvariantCulture) + "|" + asset.InstanceID.ToString(CultureInfo.InvariantCulture);
 				int amount = (int) asset.Amount;
-				counts[classID] = counts.TryGetValue(classID, out int current) ? current + amount : amount;
+				counts[classKey] = counts.TryGetValue(classKey, out int current) ? current + amount : amount;
 			}
 
 			int minimum = int.MaxValue;
@@ -706,7 +777,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				}
 			}
 
-			foreach ((ulong classID, int count) in counts) {
+			foreach ((string classKey, int count) in counts) {
 				int surplus = count - minimum;
 
 				foreach (Asset asset in group) {
@@ -714,7 +785,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						break;
 					}
 
-					if (asset.ClassID != classID) {
+					string assetKey = asset.ClassID.ToString(CultureInfo.InvariantCulture) + "|" + asset.InstanceID.ToString(CultureInfo.InvariantCulture);
+					if (!string.Equals(assetKey, classKey, StringComparison.Ordinal)) {
 						continue;
 					}
 
@@ -730,12 +802,14 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private static Asset CloneAsset(Asset asset, uint amount) => new Asset(asset.AppID, asset.ContextID, asset.ClassID, amount, asset.Description, asset.AssetID, asset.InstanceID);
 
+	private static string AssetKey(Asset asset) => asset.AppID.ToString(CultureInfo.InvariantCulture) + "|" + asset.ContextID.ToString(CultureInfo.InvariantCulture) + "|" + asset.AssetID.ToString(CultureInfo.InvariantCulture);
+
 	private static IEnumerable<PendingTrade> BuildTrades(
 		IReadOnlyDictionary<Bot, List<Asset>> sources,
 		IReadOnlyDictionary<MatchTarget, List<Asset>> targets,
 		PluginConfig config
 	) {
-		var used = new HashSet<Asset>();
+		var used = new HashSet<string>();
 		var usedTargets = new HashSet<string>();
 
 		foreach ((Bot sourceBot, List<Asset> sourceCards) in sources) {
@@ -758,13 +832,17 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				}
 
 				foreach (List<Asset> group in groups.Values) {
+					if (usedTargets.Contains(targetKey)) {
+						break;
+					}
+
 					Asset example = group[0];
 					if (target.AllowedTypes != null && !target.AllowedTypes.Contains(example.Type)) {
 						continue;
 					}
 
 					List<Asset> receiveCandidates = targetCards
-						.Where(asset => !used.Contains(asset) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
+						.Where(asset => !used.Contains(AssetKey(asset)) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
 						.Take(config.MaxCardsPerOffer)
 						.ToList();
 
@@ -772,7 +850,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						continue;
 					}
 
-					List<Asset> give = group.Where(asset => !used.Contains(asset)).Take(receiveCandidates.Count).ToList();
+					List<Asset> give = group.Where(asset => !used.Contains(AssetKey(asset))).Take(receiveCandidates.Count).ToList();
 					if (give.Count == 0) {
 						continue;
 					}
@@ -783,7 +861,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 					}
 
 					foreach (Asset asset in give.Concat(receive)) {
-						used.Add(asset);
+						used.Add(AssetKey(asset));
 					}
 
 					usedTargets.Add(targetKey);
@@ -799,32 +877,13 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private sealed record PendingTrade(Bot Source, MatchTarget Target, List<Asset> Give, List<Asset> Receive);
 
-	private sealed class ListingResponse {
-		[JsonPropertyName("Result")]
-		public List<ListingBot>? Result { get; set; }
-	}
-
 	private sealed class ListingBot {
-		[JsonPropertyName("SteamID")]
 		public ulong SteamID { get; set; }
-
-		[JsonPropertyName("TradeToken")]
 		public string? TradeToken { get; set; }
-
-		[JsonPropertyName("Nickname")]
 		public string? Nickname { get; set; }
-
-		[JsonPropertyName("MatchableTypes")]
 		public List<byte>? MatchableTypes { get; set; }
-
-		[JsonPropertyName("MatchEverything")]
 		public bool MatchEverything { get; set; }
-
-		[JsonPropertyName("MaxTradeHoldDuration")]
-		public byte MaxTradeHoldDuration { get; set; }
-
-		[JsonPropertyName("TotalInventoryCount")]
-		public uint TotalInventoryCount { get; set; }
+		public byte? MaxTradeHoldDuration { get; set; }
 	}
 
 	private sealed class BotAutomationConfig {

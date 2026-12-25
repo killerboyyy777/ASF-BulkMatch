@@ -218,7 +218,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	}
 
 	internal async Task<(int Slots, HashSet<ulong> Partners)> GetOfferCapacity(Bot bot, CancellationToken cancellationToken) {
-		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(null, false, true, false, cancellationToken).ConfigureAwait(false);
+		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, false, true, false, cancellationToken).ConfigureAwait(false);
 		if (offers == null) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not read sent offers for {bot.BotName}; skipping this bot.");
 
@@ -269,7 +269,15 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				continue;
 			}
 
-			HashSet<TradeOffer>? current = await bot.ArchiWebHandler.GetTradeOffers(null, false, true, true, cancellationToken).ConfigureAwait(false);
+			HashSet<TradeOffer>? current;
+			try {
+				current = await bot.ArchiWebHandler.GetTradeOffers(null, false, true, true, cancellationToken).ConfigureAwait(false);
+			} catch (Exception e) when (e is not OperationCanceledException) {
+				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not reconcile sent offers for {bot.BotName}: {e.GetType().Name}: {e.Message}");
+
+				continue;
+			}
+
 			if (current == null) {
 				continue;
 			}
@@ -321,7 +329,16 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					case ETradeOfferState.CreatedNeedsConfirmation:
 					case ETradeOfferState.InEscrow:
 						if (DateTime.UtcNow - tracked.SentAt > TimeSpan.FromHours(Config.OfferExpiryHours) || IsBlacklisted(tracked.PartnerSteamID)) {
-							if (await bot.ArchiWebHandler.CancelTradeOffer(tracked.OfferID, cancellationToken).ConfigureAwait(false)) {
+							bool cancelled;
+							try {
+								cancelled = await bot.ArchiWebHandler.CancelTradeOffer(tracked.OfferID, cancellationToken).ConfigureAwait(false);
+							} catch (Exception e) when (e is not OperationCanceledException) {
+								ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not cancel stale offer {tracked.OfferID} for {bot.BotName}: {e.GetType().Name}: {e.Message}");
+
+								break;
+							}
+
+							if (cancelled) {
 								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
 								removed.Add(tracked.OfferID);
 								InvalidateCachedInventory(bot.SteamID);
@@ -438,7 +455,7 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 			var cards = new List<Asset>(cached.Cards);
 			update(cards);
-			Inventories[steamID] = new CachedInventory(DateTime.UtcNow, cards);
+			Inventories[steamID] = new CachedInventory(cached.At, cards);
 		}
 	}
 
@@ -535,10 +552,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			return offers;
 		});
 
-		HashSet<ulong> givenIDs = give.Select(asset => asset.AssetID).ToHashSet();
-		UpdateCachedInventory(source.SteamID, cards => cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID)));
-		HashSet<ulong> receivedIDs = receive.Select(asset => asset.AssetID).ToHashSet();
-		UpdateCachedInventory(target.SteamID, cards => cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID)));
+		InvalidateCachedInventory(source.SteamID);
+		InvalidateCachedInventory(target.SteamID);
 		SaveBotState(source);
 	}
 
@@ -565,7 +580,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 
 		var result = new StringBuilder("\"");
-		foreach (char character in value) {
+		for (int index = 0; index < value.Length; index++) {
+			char character = value[index];
 			switch (character) {
 				case '"':
 					result.Append("\\\"");
@@ -589,7 +605,9 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					result.Append("\\t");
 					break;
 				default:
-					if (character < 0x20) {
+					if (char.IsHighSurrogate(character) && index + 1 < value.Length && char.IsLowSurrogate(value[index + 1])) {
+						result.Append(character).Append(value[++index]);
+					} else if (char.IsSurrogate(character) || character < 0x20) {
 						result.Append("\\u").Append(((int) character).ToString("x4", CultureInfo.InvariantCulture));
 					} else {
 						result.Append(character);
@@ -654,8 +672,10 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 				offers.Append(']');
 
-				bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, JsonDocument.Parse(offers.ToString()).RootElement.Clone());
-				bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, JsonDocument.Parse(SerializeBlacklist()).RootElement.Clone());
+				using JsonDocument offersDocument = JsonDocument.Parse(offers.ToString());
+				using JsonDocument blacklistDocument = JsonDocument.Parse(SerializeBlacklist());
+				bot.BotDatabase.SaveToJsonStorage(OffersStorageKey, offersDocument.RootElement.Clone());
+				bot.BotDatabase.SaveToJsonStorage(BlacklistStorageKey, blacklistDocument.RootElement.Clone());
 			} catch (Exception e) {
 				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not save tracking state for {bot.BotName}: {e.Message}");
 			}

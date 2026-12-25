@@ -2,7 +2,7 @@
 
 An ArchiSteamFarm 7.x plugin that finds 1:1 trading-card matches and sends the offers automatically. It adds per-bot scheduling, throttling, cancellation and a dry run. It was inspired by the patched ASF-STM userscript.
 
-The project targets ASF 7.0.0.12 and .NET 11. It is built and tested against the generic ASF variant. The code avoids APIs that OS-specific trimming removes: friend enumeration uses reflection, listing requests go through ASF's `WebBrowser`, and offer tracking writes JSON text directly. Friend enumeration and listing JSON deserialization on a trimmed OS-specific build have not been verified.
+The project targets ASF 7.0.0.12 and .NET 11. It is built against the generic ASF variant and tested on both generic and OS-specific builds. Listing requests use `HttpClient` and manual `JsonDocument` parsing, and offer tracking writes JSON text directly, so both work on trimmed OS-specific builds. Friend enumeration uses reflection against `SteamKit2.SteamFriends`, whose methods are trimmed out of OS-specific builds; `MatchFriends` requires generic ASF and logs a warning when unsupported.
 
 ## Read this first
 
@@ -15,7 +15,7 @@ If the official matcher does what you need, use it instead. If ASF has been usef
 | Source | Config | How it works |
 | --- | --- | --- |
 | Your own bots | `MatchOwnBots`, default `true` | Reads each online bot's inventory with `Actions.GetInventory`. |
-| ASF public listing | `MatchListing`, default `true` | Fetches the public `/Api/Listing/Bots` endpoint the userscript uses, then reads each listed bot's Steam inventory with `ArchiWebHandler.GetInventoryAsync`. Respects `MatchableTypes` and `MaxTradeHoldDuration`; listing bots marked `MatchEverything` skip the card-type restriction. |
+| ASF public listing | `MatchListing`, default `true` | Fetches the public `/Api/Listing/Bots` endpoint the userscript uses, then reads each listed bot's Steam inventory with `ArchiWebHandler.GetInventoryAsync`. Respects `MatchableTypes` and `MaxTradeHoldDuration`; `MatchEverything` bots skip the `MatchableTypes` check but are still limited to trading cards. |
 | Steam friends | `MatchFriends`, default `false` | Enumerates `Bot.SteamFriends` and reads each friend's inventory. Friends trade without a token. Private inventories are skipped. |
 
 Within each game, card type and rarity group, the lowest owned count across card classes is the set you keep. Anything above that is surplus. A surplus card from one of your bots is paired with a surplus card of the same game, type and rarity from a target. `Trading.IsFairExchange` checks the pair, then `ArchiWebHandler.SendTradeOffer` sends it with the target's token.
@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact numeric assembly version, for example `1.5.4.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so an accidental `main` release cannot become GitHub's latest release and break auto-update.
+Releases must be tagged with the exact numeric assembly version, for example `1.5.5.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so a stray tag push cannot become GitHub's latest release and break auto-update.
 
 ## Commands
 
@@ -141,13 +141,13 @@ With no bot names, `BULKMATCH` uses every online bot. Run `BULKMATCHDRY` before 
 | `MatchFriends` | `false` | Matches friends of each participating bot. |
 | `DelayMs` | `5000` | Pause between planned trades. Raise it if Steam rejects offers. |
 | `ScanDelayMs` | `1500` | Pause between listing and friend inventory reads. |
-| `MaxOffers` | `50` | Cap on offers per run. |
+| `MaxOffers` | `50` | Cap on offer attempts per run, including sends that fail or lack a token. |
 | `MaxCardsPerOffer` | `25` | Cap on cards in one offer, hard cap 127 so one forced offer stays under Steam's 255-item total limit. |
 | `MaxListingBots` | `50` | How many listing bots to scan. |
 | `MaxTradeHold` | `15` | Skips listing bots whose trade hold exceeds this. |
 | `CacheMinutes` | ignored | Legacy key kept for compatibility. It has no effect; use `InventoryCacheMinutes`. |
 | `MaxErrors` | `3` | Stops scanning after this many failed inventory reads. |
-| `InventoryCacheMinutes` | `30` | Reuses cached inventories. Cards sent in an offer are removed from the sender's cache immediately, and accepted trades update both sides. |
+| `InventoryCacheMinutes` | `30` | Reuses cached inventories. Sending an offer invalidates both sides' cached inventories, and accepted trades update cached inventories on both sides. |
 | `OfferCheckIntervalMinutes` | `5` | How often sent offers are reconciled with Steam. |
 | `OfferExpiryHours` | `24` | Cancels active offers older than this. |
 | `DeclineThreshold` | `3` | Failed scans before an automatic blacklist entry is added. |
@@ -166,7 +166,7 @@ ASF restarts bots when `ASF.json` changes, as with any config edit.
 
 ## Rate limits and safety
 
-Scans and sends run one at a time. Automated cycles cannot overlap with manual runs. `ScanDelayMs` spaces out foreign inventory reads, inventory data is cached, and `MaxErrors` ends a scan that keeps failing. `DelayMs`, `MaxOffers` and `MaxCardsPerOffer` bound each sending burst. `PartnerCooldownHours` skips repeat offers to the same source and partner. `DryRun` applies the same capacity, cooldown and token checks as a live run; it only skips `SendTradeOffer`. `BULKMATCHCANCEL` uses offer records persisted in `BotDatabase`; only the in-session counter is memory-only.
+Scans and sends run one at a time. Automated cycles cannot overlap with manual runs. `ScanDelayMs` spaces out foreign inventory reads, inventory data is cached, and `MaxErrors` ends a scan that keeps failing. `DelayMs`, `MaxOffers` and `MaxCardsPerOffer` bound each sending burst. `PartnerCooldownHours` skips repeat offers to the same source and partner. `DryRun` applies the same capacity, cooldown and token checks as a live run; it skips `SendTradeOffer` and the post-send tracking, confirmation and strike bookkeeping. `BULKMATCHCANCEL` uses offer records persisted in `BotDatabase`; only the in-session counter is memory-only.
 
 ## Offer lifecycle and inventory cache
 
@@ -174,7 +174,7 @@ Every sent offer is recorded with its partner, timestamp and asset IDs in the bo
 
 **Mobile confirmation.** When Steam requires a 2FA confirmation for a sent offer, the plugin calls `HandleTwoFactorAuthenticationConfirmations` for those offer IDs and records which offers need it. The offer monitor retries confirmations only for tracked offers flagged as requiring mobile confirmation. Offers sent by older versions without that flag are not retried.
 
-**Accepted.** The cached inventory of both sides changes. You lose the cards you gave and gain the cards you received. Incoming trades accepted by ASF update the same cache through `IBotTradeOfferResults`.
+**Accepted.** Cached inventories of both sides are updated when present: you lose the cards you gave and gain the cards you received. Incoming trades accepted by ASF update the bot's own cache through `IBotTradeOfferResults`.
 
 **Declined or failed.** A listing bot gets at most one strike per scan, whether an offer was declined or the send failed. After `DeclineThreshold` separate scans with a strike, its SteamID goes into the automatic blacklist. The blacklist is saved to every bot's database and merged on startup. `AutoBlacklistExpireHours` sets a lifetime for that entry; `0` means it never expires. A successful offer does not clear strikes.
 
@@ -182,11 +182,11 @@ Every sent offer is recorded with its partner, timestamp and asset IDs in the bo
 
 **Expired, cancelled, reverted or invalid.** The plugin drops the record.
 
-Inventories are cached by SteamID and reused within `InventoryCacheMinutes`, so repeated cycles do not download the same inventories again. Cards given in a sent offer leave the sender's cache immediately. Each bot is capped at `MaxActiveOffers`, default 5, which is Steam's outgoing limit.
+Inventories are cached by SteamID and reused within `InventoryCacheMinutes`, so repeated cycles do not download the same inventories again. Sending an offer invalidates the cached inventories of both sides. Each bot is capped at `MaxActiveOffers`, default 5, which is Steam's outgoing limit.
 
 ## Installation
 
-Every release attaches `ASF-BulkMatch.dll` directly and also provides `ASF-BulkMatch-V7.zip` containing the same DLL. Both ASF variants use the same DLL.
+Every release attaches `ASF-BulkMatch.dll` directly and also provides `ASF-BulkMatch-V7.zip` containing the same DLL. The DLL runs on both generic and OS-specific ASF builds, except `MatchFriends`, which requires generic ASF.
 
 1. Download `ASF-BulkMatch.dll` from the latest release, or build it yourself.
 2. Create `plugins/ASFBulkMatch/` under your ASF directory.
@@ -195,11 +195,11 @@ Every release attaches `ASF-BulkMatch.dll` directly and also provides `ASF-BulkM
 5. Check the startup log for `BulkMatchPlugin loaded. Commands: ...`. You can also send `BULKMATCHSTATUS` through the console, Steam chat or IPC.
 6. Add `ASF-BulkMatch` to `PluginsUpdateList` in `ASF.json` if you want ASF to update it automatically.
 
-PowerShell example for a local ASF in `C:\ASF\core`:
+PowerShell example for a local Windows ASF in `<ASF directory>`:
 
 ```powershell
-New-Item -ItemType Directory -Force "C:\ASF\core\plugins\ASFBulkMatch" | Out-Null
-Copy-Item ".\ASF-BulkMatch.dll" "C:\ASF\core\plugins\ASFBulkMatch\" -Force
+New-Item -ItemType Directory -Force "<ASF directory>\plugins\ASFBulkMatch" | Out-Null
+Copy-Item ".\ASF-BulkMatch.dll" "<ASF directory>\plugins\ASFBulkMatch\" -Force
 ```
 
 Stop ASF before replacing the DLL. Do not leave loose DLLs directly in `plugins\`, since ASF scans subfolders for assemblies. Do not store backups inside `plugins\` either.
@@ -216,7 +216,7 @@ The project targets `net11.0`. It uses compile-only references to `ArchiSteamFar
 
 ## Limitations
 
-Only surplus cards are matched. Complete sets are left alone. Every surplus copy is offered, not just one per card class. Private friend inventories are skipped. `BULKMATCHCANCEL` reads tracked offers from `BotDatabase`, so it still works after an ASF restart. Friend matching on trimmed OS-specific ASF builds has not been verified. A successful HTTP response from `SendTradeOffer` does not prove that Steam accepted the offer, so check your sent offers.
+Only surplus cards are matched. Complete sets are left alone. All surplus copies are eligible, not just one per card class, though `MaxCardsPerOffer` caps each offer and one offer is planned per source and partner per run. Private friend inventories are skipped. `BULKMATCHCANCEL` reads tracked offers from `BotDatabase`, so it still works after an ASF restart. Friend matching is unsupported on trimmed OS-specific ASF builds. A successful HTTP response from `SendTradeOffer` does not prove that Steam accepted the offer, so check your sent offers.
 
 Scanning cost grows with inventory size, and the plugin has much less testing than the official matcher. Prefer the official matcher where it fits your needs.
 
