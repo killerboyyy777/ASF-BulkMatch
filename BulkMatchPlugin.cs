@@ -39,7 +39,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 5, 0);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 5, 1);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -682,15 +682,18 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 	private async Task<List<ListingBot>?> GetListing(Bot bot, CancellationToken cancellationToken) {
 		try {
-			using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-			using HttpResponseMessage response = await client.GetAsync(new Uri(ListingURL), cancellationToken).ConfigureAwait(false);
+			using var client = new HttpClient();
+			using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			timeout.CancelAfter(TimeSpan.FromSeconds(30));
+			using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(ListingURL));
+			using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token).ConfigureAwait(false);
 			if (!response.IsSuccessStatusCode) {
 				ASF.ArchiLogger.LogGenericWarning($"[{Name}] Listing fetch returned HTTP {(int) response.StatusCode}.");
 
 				return null;
 			}
 
-			string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+			string body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
 			using JsonDocument document = JsonDocument.Parse(body);
 			if (!document.RootElement.TryGetProperty("Result", out JsonElement result) || result.ValueKind != JsonValueKind.Array) {
 				return null;

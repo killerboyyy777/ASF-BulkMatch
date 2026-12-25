@@ -82,7 +82,7 @@ Add the plugin assembly name to ASF's plugin update whitelist in `ASF.json`:
 
 Then run `updateplugins` or wait for ASF's normal update check. ASF does not update custom plugins unless you list them.
 
-Releases must be tagged with the exact numeric assembly version, for example `1.5.5.0`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so a stray tag push cannot become GitHub's latest release and break auto-update.
+Releases must be tagged with the exact numeric assembly version, for example `1.5.5.1`, and contain `ASF-BulkMatch-V7.zip` with the DLL at the archive root. Pushing a tag builds and publishes that asset. The release workflow has no manual dispatch and rejects tags that are not numeric or do not match `<Version>` in `ASF-BulkMatch.csproj`, so a stray tag push cannot become GitHub's latest release and break auto-update.
 
 ## Commands
 
