@@ -26,9 +26,13 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 	private static readonly ConcurrentDictionary<ulong, BlacklistEntry> AutoBlacklist = new();
 	private static readonly ConcurrentDictionary<string, DateTime> RecentPartners = new();
 	private static readonly ConcurrentDictionary<ulong, CachedInventory> Inventories = new();
+	private static readonly ConcurrentDictionary<ulong, HashSet<ulong>> ReservedAssets = new();
+	private static readonly ConcurrentDictionary<ulong, (string BotName, TrackedOffer Offer)> ActiveTrackedOffers = new();
+	private static readonly ConcurrentDictionary<string, BotCapacity> BotCapacities = new(StringComparer.Ordinal);
 	private static readonly object TrackedOffersLock = new();
 	private static readonly object BlacklistLock = new();
 	private static readonly object InventoriesLock = new();
+	private static readonly object CapacityLock = new();
 	private static readonly object StateSaveLock = new();
 	private static readonly object OfferMonitorLock = new();
 	private static CancellationTokenSource? OfferMonitorCts;
@@ -81,6 +85,9 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				}
 
 				foreach (TrackedOffer offer in offers) {
+					ReserveAssetIDs(bot.SteamID, offer.GivenAssetIDs);
+					ReserveAssetIDs(offer.PartnerSteamID, offer.ReceivedAssetIDs);
+					ActiveTrackedOffers.TryAdd(offer.OfferID, (bot.BotName, offer));
 					RecentPartners[$"{bot.SteamID}:{offer.PartnerSteamID}"] = offer.SentAt;
 				}
 			}
@@ -205,7 +212,46 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 				return null;
 			}
 
-			return cached.Cards.Where(IsMatchableAsset).ToList();
+			HashSet<ulong> reserved = GetReservedAssetIDsUnsafe(steamID);
+
+			return cached.Cards.Where(asset => !reserved.Contains(asset.AssetID) && IsMatchableAsset(asset)).ToList();
+		}
+	}
+
+	internal HashSet<ulong> GetReservedAssetIDs(ulong steamID) {
+		lock (InventoriesLock) {
+			return GetReservedAssetIDsUnsafe(steamID);
+		}
+	}
+
+	private static HashSet<ulong> GetReservedAssetIDsUnsafe(ulong steamID) => ReservedAssets.TryGetValue(steamID, out HashSet<ulong>? ids) ? new HashSet<ulong>(ids) : new HashSet<ulong>();
+
+	private static void ReserveAssetIDs(ulong steamID, IEnumerable<ulong> assetIDs) {
+		lock (InventoriesLock) {
+			if (!ReservedAssets.TryGetValue(steamID, out HashSet<ulong>? ids)) {
+				ids = new HashSet<ulong>();
+				ReservedAssets[steamID] = ids;
+			}
+
+			foreach (ulong assetID in assetIDs) {
+				ids.Add(assetID);
+			}
+		}
+	}
+
+	private static void UnreserveAssetIDs(ulong steamID, IEnumerable<ulong> assetIDs) {
+		lock (InventoriesLock) {
+			if (!ReservedAssets.TryGetValue(steamID, out HashSet<ulong>? ids)) {
+				return;
+			}
+
+			foreach (ulong assetID in assetIDs) {
+				ids.Remove(assetID);
+			}
+
+			if (ids.Count == 0) {
+				ReservedAssets.TryRemove(steamID, out _);
+			}
 		}
 	}
 
@@ -217,17 +263,66 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
-	internal async Task<(int Slots, HashSet<ulong> Partners)> GetOfferCapacity(Bot bot, CancellationToken cancellationToken) {
+	internal async Task<BotCapacity> SyncCapacity(Bot bot, CancellationToken cancellationToken) {
 		HashSet<TradeOffer>? offers = await bot.ArchiWebHandler.GetTradeOffers(true, false, true, false, cancellationToken).ConfigureAwait(false);
 		if (offers == null) {
 			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Could not read sent offers for {bot.BotName}; skipping this bot.");
 
-			return (0, new HashSet<ulong>());
+			return new BotCapacity();
 		}
 
-		List<TradeOffer> active = offers.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation or ETradeOfferState.InEscrow).ToList();
+		List<TradeOffer> active = offers.Where(offer => offer.State is ETradeOfferState.Active or ETradeOfferState.CreatedNeedsConfirmation).ToList();
+		var capacity = new BotCapacity { Slots = Math.Max(0, Config.MaxActiveOffers - active.Count) };
 
-		return (Math.Max(0, Config.MaxActiveOffers - active.Count), active.Select(offer => offer.OtherSteamID64).ToHashSet());
+		foreach (TradeOffer offer in active) {
+			capacity.PartnerCounts[offer.OtherSteamID64] = capacity.PartnerCounts.TryGetValue(offer.OtherSteamID64, out int count) ? count + 1 : 1;
+			capacity.ActiveOfferIDs.Add(offer.TradeOfferID);
+		}
+
+		lock (CapacityLock) {
+			BotCapacities[bot.BotName] = capacity;
+		}
+
+		return capacity;
+	}
+
+	internal void CommitCapacity(string botName, ulong partnerSteamID, IEnumerable<ulong>? offerIDs) {
+		lock (CapacityLock) {
+			if (!BotCapacities.TryGetValue(botName, out BotCapacity? capacity)) {
+				return;
+			}
+
+			capacity.Slots = Math.Max(0, capacity.Slots - 1);
+			capacity.PartnerCounts[partnerSteamID] = capacity.PartnerCounts.TryGetValue(partnerSteamID, out int count) ? count + 1 : 1;
+
+			if (offerIDs != null) {
+				foreach (ulong offerID in offerIDs) {
+					capacity.ActiveOfferIDs.Add(offerID);
+				}
+			}
+		}
+	}
+
+	private void ReleaseCapacity(string botName, ulong partnerSteamID, ulong offerID) {
+		lock (CapacityLock) {
+			if (!BotCapacities.TryGetValue(botName, out BotCapacity? capacity)) {
+				return;
+			}
+
+			if (offerID != 0 && !capacity.ActiveOfferIDs.Remove(offerID)) {
+				return;
+			}
+
+			capacity.Slots = Math.Min(Config.MaxActiveOffers, capacity.Slots + 1);
+
+			if (capacity.PartnerCounts.TryGetValue(partnerSteamID, out int count)) {
+				if (count <= 1) {
+					capacity.PartnerCounts.Remove(partnerSteamID);
+				} else {
+					capacity.PartnerCounts[partnerSteamID] = count - 1;
+				}
+			}
+		}
 	}
 
 	private async Task OfferMonitor(CancellationToken cancellationToken) {
@@ -294,15 +389,14 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					}
 
 					removed.Add(tracked.OfferID);
-					InvalidateCachedInventory(bot.SteamID);
-					InvalidateCachedInventory(tracked.PartnerSteamID);
+					ReleaseOfferState(tracked.OfferID, botName, bot.SteamID, tracked.PartnerSteamID, null, null, false);
 
 					continue;
 				}
 
 				switch (offer.State) {
 					case ETradeOfferState.Accepted:
-						ApplyAcceptedTransfer(bot.SteamID, tracked.PartnerSteamID, offer.ItemsToGiveReadOnly, offer.ItemsToReceiveReadOnly);
+						ReleaseOfferState(tracked.OfferID, botName, bot.SteamID, tracked.PartnerSteamID, offer.ItemsToGiveReadOnly, offer.ItemsToReceiveReadOnly, true);
 						removed.Add(tracked.OfferID);
 						break;
 					case ETradeOfferState.Declined:
@@ -310,9 +404,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 							RecordStrike(tracked.PartnerSteamID, tracked.PartnerName, tracked.ScanID);
 						}
 
+						ReleaseOfferState(tracked.OfferID, botName, bot.SteamID, tracked.PartnerSteamID, null, null, false);
 						removed.Add(tracked.OfferID);
-						InvalidateCachedInventory(bot.SteamID);
-						InvalidateCachedInventory(tracked.PartnerSteamID);
 						break;
 					case ETradeOfferState.Canceled:
 					case ETradeOfferState.Countered:
@@ -321,9 +414,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 					case ETradeOfferState.InvalidItems:
 					case ETradeOfferState.Reverted:
 					case ETradeOfferState.CanceledBySecondFactor:
+						ReleaseOfferState(tracked.OfferID, botName, bot.SteamID, tracked.PartnerSteamID, null, null, false);
 						removed.Add(tracked.OfferID);
-						InvalidateCachedInventory(bot.SteamID);
-						InvalidateCachedInventory(tracked.PartnerSteamID);
 						break;
 					case ETradeOfferState.Active:
 					case ETradeOfferState.CreatedNeedsConfirmation:
@@ -340,9 +432,8 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 
 							if (cancelled) {
 								ASF.ArchiLogger.LogGenericInfo($"[{Name}] Cancelled stale offer {tracked.OfferID} to {tracked.PartnerName}.");
+								ReleaseOfferState(tracked.OfferID, botName, bot.SteamID, tracked.PartnerSteamID, null, null, false);
 								removed.Add(tracked.OfferID);
-								InvalidateCachedInventory(bot.SteamID);
-								InvalidateCachedInventory(tracked.PartnerSteamID);
 								break;
 							}
 						}
@@ -429,7 +520,30 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
-	private static void ApplyAcceptedTransfer(ulong sourceSteamID, ulong targetSteamID, IReadOnlyCollection<Asset>? given, IReadOnlyCollection<Asset>? received) {
+	private void ReleaseOfferState(ulong offerID, string botName, ulong sourceSteamID, ulong partnerSteamID, IReadOnlyCollection<Asset>? givenAssets, IReadOnlyCollection<Asset>? receivedAssets, bool accepted) {
+		ActiveTrackedOffers.TryRemove(offerID, out (string BotName, TrackedOffer Offer) active);
+		TrackedOffer? tracked = active.Offer;
+
+		List<ulong> givenIDs = givenAssets?.Select(asset => asset.AssetID).ToList() ?? tracked?.GivenAssetIDs ?? new List<ulong>();
+		List<ulong> receivedIDs = receivedAssets?.Select(asset => asset.AssetID).ToList() ?? tracked?.ReceivedAssetIDs ?? new List<ulong>();
+
+		UnreserveAssetIDs(sourceSteamID, givenIDs);
+		UnreserveAssetIDs(partnerSteamID, receivedIDs);
+
+		string ownerBotName = !string.IsNullOrEmpty(botName) ? botName : active.BotName;
+		if (!string.IsNullOrEmpty(ownerBotName)) {
+			ReleaseCapacity(ownerBotName, partnerSteamID, offerID);
+		}
+
+		if (accepted) {
+			ApplyAcceptedTransfer(sourceSteamID, partnerSteamID, givenAssets, receivedAssets);
+		} else {
+			InvalidateCachedInventory(sourceSteamID);
+			InvalidateCachedInventory(partnerSteamID);
+		}
+	}
+
+	private void ApplyAcceptedTransfer(ulong sourceSteamID, ulong targetSteamID, IReadOnlyCollection<Asset>? given, IReadOnlyCollection<Asset>? received) {
 		if (given != null) {
 			HashSet<ulong> givenIDs = given.Select(asset => asset.AssetID).ToHashSet();
 			UpdateCachedInventory(sourceSteamID, cards => {
@@ -465,14 +579,14 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 		}
 	}
 
-	private static void AddAssets(List<Asset> cards, IReadOnlyCollection<Asset>? assets) {
+	private void AddAssets(List<Asset> cards, IReadOnlyCollection<Asset>? assets) {
 		if (assets == null) {
 			return;
 		}
 
 		HashSet<ulong> known = cards.Select(asset => asset.AssetID).ToHashSet();
 		foreach (Asset asset in assets) {
-			if (known.Add(asset.AssetID)) {
+			if (IsMatchableAsset(asset) && known.Add(asset.AssetID)) {
 				cards.Add(asset);
 			}
 		}
@@ -552,8 +666,23 @@ internal sealed partial class BulkMatchPlugin : IBotTradeOfferResults {
 			return offers;
 		});
 
-		InvalidateCachedInventory(source.SteamID);
-		InvalidateCachedInventory(target.SteamID);
+		List<ulong> givenIDs = give.Select(asset => asset.AssetID).ToList();
+		List<ulong> receivedIDs = receive.Select(asset => asset.AssetID).ToList();
+
+		ReserveAssetIDs(source.SteamID, givenIDs);
+		ReserveAssetIDs(target.SteamID, receivedIDs);
+		foreach (TrackedOffer offer in added) {
+			ActiveTrackedOffers.TryAdd(offer.OfferID, (source.BotName, offer));
+		}
+
+		UpdateCachedInventory(source.SteamID, cards => {
+			cards.RemoveAll(asset => givenIDs.Contains(asset.AssetID));
+			AddAssets(cards, receive);
+		});
+		UpdateCachedInventory(target.SteamID, cards => {
+			cards.RemoveAll(asset => receivedIDs.Contains(asset.AssetID));
+			AddAssets(cards, give);
+		});
 		SaveBotState(source);
 	}
 

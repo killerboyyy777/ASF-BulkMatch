@@ -39,7 +39,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 	public string RepositoryName => "killerboyyy777/ASF-BulkMatch";
 
 	[JsonInclude]
-	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 5, 1);
+	public Version Version => typeof(BulkMatchPlugin).Assembly.GetName().Version ?? new Version(1, 5, 6, 0);
 
 	public Task<ReleaseAsset?> GetTargetReleaseAsset(Version asfVersion, string asfVariant, Version newPluginVersion, IReadOnlyCollection<ReleaseAsset> releaseAssets, CancellationToken cancellationToken = default) {
 		ReleaseAsset? preferred = releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, "ASF-BulkMatch-V7.zip", StringComparison.OrdinalIgnoreCase));
@@ -265,11 +265,10 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			return "Another BULKMATCH operation is still finishing.";
 		}
 
-		var sourceCards = new Dictionary<Bot, List<Asset>>();
+		var context = new RunContext(Config, dryRun, cancellationToken);
 
 		try {
-			CurrentScanId = Guid.NewGuid().ToString("N");
-			var targets = new Dictionary<MatchTarget, List<Asset>>();
+			CurrentScanId = context.ScanId;
 
 			IReadOnlyCollection<Bot> onlineBots = Bot.BotsReadOnly?.Values.Where(bot => bot.IsConnectedAndLoggedOn).ToList() ?? bots.Where(bot => bot.IsConnectedAndLoggedOn).ToList();
 			HashSet<Bot> sourceBots = bots.Where(bot => bot.IsConnectedAndLoggedOn).ToHashSet();
@@ -282,23 +281,34 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 					continue;
 				}
 
-				List<Asset> surplus = Surplus(inventory);
-				if (sourceBots.Contains(bot)) {
-					sourceCards[bot] = surplus;
-				}
+				var view = new InventoryView(bot.SteamID, inventory);
+				context.Views[bot.SteamID] = view;
 
-				if (Config.MatchOwnBots && !IsBlacklisted(bot.SteamID)) {
-					targets[new MatchTarget(bot.BotName, bot.SteamID, null, null, bot)] = surplus;
+				if (sourceBots.Contains(bot)) {
+					context.SourceBots.Add(bot);
+					context.Capacities[bot.BotName] = await SyncCapacity(bot, cancellationToken).ConfigureAwait(false);
 				}
 			}
 
-			if (sourceCards.Count == 0) {
+			if (context.SourceBots.Count == 0) {
 				return "No online bot returned an inventory.";
 			}
 
-			Bot scanner = sourceCards.Keys.First();
 			int errors = 0;
 			HashSet<ulong> ownSteamIDs = Bot.BotsReadOnly?.Values.Select(bot => bot.SteamID).ToHashSet() ?? new HashSet<ulong>();
+
+			if (Config.MatchOwnBots) {
+				foreach (Bot bot in onlineBots) {
+					cancellationToken.ThrowIfCancellationRequested();
+					if (IsBlacklisted(bot.SteamID) || !context.Views.TryGetValue(bot.SteamID, out InventoryView? view)) {
+						continue;
+					}
+
+					await SendMatchesForTarget(context, new MatchTarget(bot.BotName, bot.SteamID, null, null, bot), view).ConfigureAwait(false);
+				}
+			}
+
+			Bot scanner = context.SourceBots.First();
 
 			if (Config.MatchListing) {
 				List<ListingBot>? listing = await GetListing(scanner, cancellationToken).ConfigureAwait(false);
@@ -309,7 +319,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 
 					foreach (ListingBot entry in eligible.Take(Config.MaxListingBots)) {
 						cancellationToken.ThrowIfCancellationRequested();
-						if (errors >= Config.MaxErrors) {
+						if (errors >= Config.MaxErrors || context.Attempted >= Config.MaxOffers) {
 							break;
 						}
 
@@ -340,8 +350,10 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						}
 
 						var target = new MatchTarget($"listing:{entry.Nickname ?? entry.SteamID.ToString()}", entry.SteamID, entry.TradeToken, allowed, null, entry.MatchEverything);
-						targets[target] = Surplus(foreign, allowed);
+						var targetView = new InventoryView(entry.SteamID, foreign, GetReservedAssetIDs(entry.SteamID));
+						context.Views[entry.SteamID] = targetView;
 
+						await SendMatchesForTarget(context, target, targetView).ConfigureAwait(false);
 						await Task.Delay(Config.ScanDelayMs, cancellationToken).ConfigureAwait(false);
 					}
 				}
@@ -350,7 +362,7 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			if (Config.MatchFriends) {
 				foreach (Bot bot in bots) {
 					cancellationToken.ThrowIfCancellationRequested();
-					if (errors >= Config.MaxErrors) {
+					if (errors >= Config.MaxErrors || context.Attempted >= Config.MaxOffers) {
 						break;
 					}
 
@@ -359,7 +371,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 					}
 
 					foreach (ulong friendID in GetFriendIDs(bot)) {
-						if (errors >= Config.MaxErrors) {
+						cancellationToken.ThrowIfCancellationRequested();
+						if (errors >= Config.MaxErrors || context.Attempted >= Config.MaxOffers) {
 							break;
 						}
 
@@ -380,127 +393,238 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 						}
 
 						var target = new MatchTarget($"friend:{friendID}", friendID, null, null, null);
-						targets[target] = Surplus(foreign);
+						var targetView = new InventoryView(friendID, foreign, GetReservedAssetIDs(friendID));
+						context.Views[friendID] = targetView;
 
+						await SendMatchesForTarget(context, target, targetView).ConfigureAwait(false);
 						await Task.Delay(Config.ScanDelayMs, cancellationToken).ConfigureAwait(false);
 					}
 				}
 			}
 
-			List<PendingTrade> trades = BuildTrades(sourceCards, targets, Config).ToList();
-			if (trades.Count == 0) {
-				return "No fair 1:1 matches found.";
-			}
-
-			ASF.ArchiLogger.LogGenericInfo($"[{Name}] {trades.Count} offers planned ({string.Join(", ", targets.Keys.Select(target => target.Name).Take(5))}).");
-
-			int sent = 0;
-			int failed = 0;
-			int attempted = 0;
-			var capacity = new Dictionary<Bot, (int Slots, HashSet<ulong> Partners)>();
-
-			foreach (Bot source in sourceCards.Keys) {
-				capacity[source] = await GetOfferCapacity(source, cancellationToken).ConfigureAwait(false);
-			}
-
-			var exhausted = new HashSet<Bot>();
-
-			for (int index = 0; index < trades.Count; index++) {
-				cancellationToken.ThrowIfCancellationRequested();
-				if (attempted >= Config.MaxOffers) {
-					break;
-				}
-
-				PendingTrade trade = trades[index];
-
-				if (!capacity.TryGetValue(trade.Source, out var sourceCapacity) || exhausted.Contains(trade.Source)) {
-					continue;
-				}
-
-				if (sourceCapacity.Slots <= 0) {
-					ASF.ArchiLogger.LogGenericWarning($"[{Name}] {trade.Source.BotName} is out of free offer slots.");
-					exhausted.Add(trade.Source);
-
-					continue;
-				}
-
-				if (sourceCapacity.Partners.Contains(trade.Target.SteamID)) {
-					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {trade.Target.Name}: an offer to that partner is already active.");
-
-					continue;
-				}
-
-				if (IsPartnerCoolingDown(trade.Source.SteamID, trade.Target.SteamID)) {
-					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {trade.Target.Name}: partner cooldown is still active.");
-
-					continue;
-				}
-
-				attempted++;
-				string? token = await ResolveTradeToken(trade, cancellationToken).ConfigureAwait(false);
-				bool tokenRequired = !trade.Target.Name.StartsWith("friend:", StringComparison.Ordinal);
-
-				if (!tokenRequired || !string.IsNullOrEmpty(token)) {
-					if (dryRun) {
-						CommitSlot(capacity, trade.Source, trade.Target.SteamID);
-						sent++;
-						ASF.ArchiLogger.LogGenericInfo($"[{Name}] DRY RUN: {trade.Source.BotName} -> {trade.Target.Name}, {trade.Give.Count} card(s), apps: {string.Join(", ", trade.Give.Select(asset => asset.RealAppID).Distinct())}");
-					} else {
-						(bool Success, HashSet<ulong>? TradeOfferIDs, HashSet<ulong>? MobileTradeOfferIDs) result = await trade.Source.ArchiWebHandler.SendTradeOffer(
-							trade.Target.SteamID, trade.Give, trade.Receive, token, Config.Message, true, cancellationToken: cancellationToken
-						).ConfigureAwait(false);
-
-						if (result.Success) {
-							CommitSlot(capacity, trade.Source, trade.Target.SteamID);
-							sent++;
-							MarkPartnerSent(trade.Source.SteamID, trade.Target.SteamID);
-							HashSet<ulong>? allOfferIDs = result.TradeOfferIDs;
-							if (result.MobileTradeOfferIDs != null) {
-								allOfferIDs ??= new HashSet<ulong>();
-								allOfferIDs.UnionWith(result.MobileTradeOfferIDs);
-							}
-
-							trackOffers(allOfferIDs);
-							TrackSentOffer(trade.Source, trade.Target, trade.Give, trade.Receive, allOfferIDs, result.MobileTradeOfferIDs);
-							ASF.ArchiLogger.LogGenericInfo($"[{Name}] Sent {trade.Give.Count} card(s) from {trade.Source.BotName} to {trade.Target.Name}.");
-
-							try {
-								await ConfirmMobileOffers(trade.Source, result.MobileTradeOfferIDs, cancellationToken).ConfigureAwait(false);
-							} catch (Exception e) when (e is not OperationCanceledException) {
-								ASF.ArchiLogger.LogGenericWarning($"[{Name}] Mobile confirmation failed for {trade.Source.BotName}: {e.Message}");
-							}
-						} else {
-							failed++;
-							RecordListingFailure(trade.Target.SteamID, trade.Target.Name, CurrentScanId);
-							ASF.ArchiLogger.LogGenericWarning($"[{Name}] Failed {trade.Source.BotName} -> {trade.Target.Name}.");
-						}
-					}
-				} else {
-					failed++;
-					if (!dryRun) {
-						RecordListingFailure(trade.Target.SteamID, trade.Target.Name, CurrentScanId);
-					}
-
-					ASF.ArchiLogger.LogGenericWarning($"[{Name}] No trade token for {trade.Target.Name}, skipping.");
-				}
-
-				if (index < trades.Count - 1) {
-					await Task.Delay(Config.DelayMs, cancellationToken).ConfigureAwait(false);
-				}
-			}
-
 			return dryRun
-				? $"BULKMATCH dry run: {sent} planned offers passed the same checks as a live run; none sent. See the ASF log for each trade."
-				: $"BULKMATCH finished: {sent} sent, {failed} failed, of {trades.Count} planned offers. {GetTrackedOfferCount()} offers tracked for BULKMATCHCANCEL.";
+				? $"BULKMATCH dry run: {context.Sent} planned offers passed the same checks as a live run; none sent. See the ASF log for each trade."
+				: $"BULKMATCH finished: {context.Sent} sent, {context.Failed} failed, of {context.Attempted} attempted offers. {GetTrackedOfferCount()} offers tracked for BULKMATCHCANCEL.";
 		} catch (OperationCanceledException) {
 			if (!dryRun && Config.CancelOnStop) {
-				await CancelTrackedOffersForSources(sourceCards.Keys, CurrentScanId).ConfigureAwait(false);
+				await CancelTrackedOffersForSources(context.SourceBots, context.ScanId).ConfigureAwait(false);
 			}
 
 			return "BULKMATCH stopped by user.";
 		} finally {
 			RunSemaphore.Release();
 		}
+	}
+
+	private async Task SendMatchesForTarget(RunContext context, MatchTarget target, InventoryView targetView) {
+		if (context.UsedTargets.Contains(target.SteamID) || context.Attempted >= context.Config.MaxOffers) {
+			return;
+		}
+
+		context.UsedTargets.Add(target.SteamID);
+
+		PendingTrade? trade = BuildTradeForTarget(context, target, targetView);
+		if (trade == null) {
+			return;
+		}
+
+		if (!context.Capacities.TryGetValue(trade.Source.BotName, out BotCapacity? sourceCapacity) || sourceCapacity.Slots <= 0) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] {trade.Source.BotName} is out of free offer slots.");
+
+			return;
+		}
+
+		if (sourceCapacity.PartnerCounts.TryGetValue(target.SteamID, out int activeToPartner) && activeToPartner > 0) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {target.Name}: an offer to that partner is already active.");
+
+			return;
+		}
+
+		if (IsPartnerCoolingDown(trade.Source.SteamID, target.SteamID)) {
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] Skipping {target.Name}: partner cooldown is still active.");
+
+			return;
+		}
+
+		context.Attempted++;
+		string? token = await ResolveTradeToken(trade, context.CancellationToken).ConfigureAwait(false);
+		bool tokenRequired = !target.Name.StartsWith("friend:", StringComparison.Ordinal);
+
+		if (!tokenRequired || !string.IsNullOrEmpty(token)) {
+			if (context.DryRun) {
+				CommitCapacity(trade.Source.BotName, target.SteamID, null);
+				context.Sent++;
+				UpdateViewsForTrade(context, trade);
+				ASF.ArchiLogger.LogGenericInfo($"[{Name}] DRY RUN: {trade.Source.BotName} -> {target.Name}, {trade.Give.Count} card(s), apps: {string.Join(", ", trade.Give.Select(asset => asset.RealAppID).Distinct())}");
+			} else {
+				(bool Success, HashSet<ulong>? TradeOfferIDs, HashSet<ulong>? MobileTradeOfferIDs) result = await trade.Source.ArchiWebHandler.SendTradeOffer(
+					target.SteamID, trade.Give, trade.Receive, token, context.Config.Message, true, cancellationToken: context.CancellationToken
+				).ConfigureAwait(false);
+
+				if (result.Success) {
+					HashSet<ulong>? allOfferIDs = result.TradeOfferIDs;
+					if (result.MobileTradeOfferIDs != null) {
+						allOfferIDs ??= new HashSet<ulong>();
+						allOfferIDs.UnionWith(result.MobileTradeOfferIDs);
+					}
+
+					CommitCapacity(trade.Source.BotName, target.SteamID, allOfferIDs);
+					context.Sent++;
+					MarkPartnerSent(trade.Source.SteamID, target.SteamID);
+					trackOffers(allOfferIDs);
+					TrackSentOffer(trade.Source, target, trade.Give, trade.Receive, allOfferIDs, result.MobileTradeOfferIDs);
+					UpdateViewsForTrade(context, trade);
+					ASF.ArchiLogger.LogGenericInfo($"[{Name}] Sent {trade.Give.Count} card(s) from {trade.Source.BotName} to {target.Name}.");
+
+					try {
+						await ConfirmMobileOffers(trade.Source, result.MobileTradeOfferIDs, context.CancellationToken).ConfigureAwait(false);
+					} catch (Exception e) when (e is not OperationCanceledException) {
+						ASF.ArchiLogger.LogGenericWarning($"[{Name}] Mobile confirmation failed for {trade.Source.BotName}: {e.Message}");
+					}
+				} else {
+					context.Failed++;
+					RecordListingFailure(target.SteamID, target.Name, context.ScanId);
+					ASF.ArchiLogger.LogGenericWarning($"[{Name}] Failed {trade.Source.BotName} -> {target.Name}.");
+				}
+			}
+		} else {
+			context.Failed++;
+			if (!context.DryRun) {
+				RecordListingFailure(target.SteamID, target.Name, context.ScanId);
+			}
+
+			ASF.ArchiLogger.LogGenericWarning($"[{Name}] No trade token for {target.Name}, skipping.");
+		}
+
+		if (context.Attempted < context.Config.MaxOffers && context.Config.DelayMs > 0) {
+			await Task.Delay(context.Config.DelayMs, context.CancellationToken).ConfigureAwait(false);
+		}
+	}
+
+	private static PendingTrade? BuildTradeForTarget(RunContext context, MatchTarget target, InventoryView targetView) {
+		PendingTrade? best = null;
+
+		foreach (Bot source in context.SourceBots) {
+			if (target.LocalBot == source || !context.Views.TryGetValue(source.SteamID, out InventoryView? sourceView)) {
+				continue;
+			}
+
+			if (!context.Capacities.TryGetValue(source.BotName, out BotCapacity? capacity) || capacity.Slots <= 0) {
+				continue;
+			}
+
+			if (capacity.PartnerCounts.TryGetValue(target.SteamID, out int activeToPartner) && activeToPartner > 0) {
+				continue;
+			}
+
+			var give = new List<Asset>();
+			var receive = new List<Asset>();
+			var localUsed = new HashSet<string>(StringComparer.Ordinal);
+
+			foreach ((string groupKey, GroupView group) in sourceView.Groups) {
+				if (give.Count >= context.Config.MaxCardsPerOffer) {
+					break;
+				}
+
+				if (!targetView.Groups.TryGetValue(groupKey, out GroupView? targetGroup)) {
+					continue;
+				}
+
+				if (target.AllowedTypes != null && !target.AllowedTypes.Contains(group.Type)) {
+					continue;
+				}
+
+				foreach (Asset giveAsset in group.Surplus) {
+					if (give.Count >= context.Config.MaxCardsPerOffer) {
+						break;
+					}
+
+					string giveKey = InventoryView.AssetKey(giveAsset);
+					if (context.UsedAssets.Contains(giveKey) || !localUsed.Add(giveKey)) {
+						continue;
+					}
+
+					string giveClass = InventoryView.ClassKey(giveAsset);
+					if (!target.MatchEverything && !targetGroup.NeededClasses.Contains(giveClass)) {
+						continue;
+					}
+
+					Asset? receiveAsset = null;
+					foreach (Asset candidate in targetGroup.Surplus) {
+						string receiveKey = InventoryView.AssetKey(candidate);
+						if (context.UsedAssets.Contains(receiveKey) || localUsed.Contains(receiveKey)) {
+							continue;
+						}
+
+						string receiveClass = InventoryView.ClassKey(candidate);
+						if (string.Equals(receiveClass, giveClass, StringComparison.Ordinal) || !group.NeededClasses.Contains(receiveClass)) {
+							continue;
+						}
+
+						receiveAsset = candidate;
+
+						break;
+					}
+
+					if (receiveAsset == null) {
+						continue;
+					}
+
+					give.Add(giveAsset);
+					receive.Add(receiveAsset);
+					localUsed.Add(InventoryView.AssetKey(receiveAsset));
+				}
+			}
+
+			if (give.Count == 0 || give.Count != receive.Count || !Trading.IsFairExchange(give, receive)) {
+				continue;
+			}
+
+			if (best == null || give.Count > best.Give.Count) {
+				best = new PendingTrade(source, target, give, receive);
+			}
+		}
+
+		return best;
+	}
+
+	private static void UpdateViewsForTrade(RunContext context, PendingTrade trade) {
+		List<ulong> givenIDs = trade.Give.Select(asset => asset.AssetID).ToList();
+		List<ulong> receivedIDs = trade.Receive.Select(asset => asset.AssetID).ToList();
+
+		if (context.Views.TryGetValue(trade.Source.SteamID, out InventoryView? sourceView)) {
+			sourceView.ApplyTransfer(givenIDs, trade.Receive);
+		}
+
+		if (context.Views.TryGetValue(trade.Target.SteamID, out InventoryView? targetView)) {
+			targetView.ApplyTransfer(receivedIDs, trade.Give);
+		}
+
+		foreach (Asset asset in trade.Give.Concat(trade.Receive)) {
+			context.UsedAssets.Add(InventoryView.AssetKey(asset));
+		}
+	}
+
+	private sealed class RunContext {
+		internal RunContext(PluginConfig config, bool dryRun, CancellationToken cancellationToken) {
+			Config = config;
+			DryRun = dryRun;
+			CancellationToken = cancellationToken;
+			ScanId = Guid.NewGuid().ToString("N");
+		}
+
+		internal PluginConfig Config { get; }
+		internal bool DryRun { get; }
+		internal CancellationToken CancellationToken { get; }
+		internal string ScanId { get; }
+		internal HashSet<Bot> SourceBots { get; } = new();
+		internal Dictionary<ulong, InventoryView> Views { get; } = new();
+		internal Dictionary<string, BotCapacity> Capacities { get; } = new(StringComparer.Ordinal);
+		internal HashSet<string> UsedAssets { get; } = new(StringComparer.Ordinal);
+		internal HashSet<ulong> UsedTargets { get; } = new();
+		internal int Attempted;
+		internal int Sent;
+		internal int Failed;
 	}
 
 	private async Task<string> CancelTrackedOffers(Bot bot, CancellationToken cancellationToken, string? scanID = null) {
@@ -551,16 +675,6 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 				source.ArchiLogger.LogGenericWarning($"[{Name}] Stop cleanup failed for {source.BotName}: {e.Message}");
 			}
 		}
-	}
-
-	private static void CommitSlot(Dictionary<Bot, (int Slots, HashSet<ulong> Partners)> capacity, Bot source, ulong partnerSteamID) {
-		if (!capacity.TryGetValue(source, out var sourceCapacity)) {
-			return;
-		}
-
-		sourceCapacity.Slots--;
-		sourceCapacity.Partners.Add(partnerSteamID);
-		capacity[source] = sourceCapacity;
 	}
 
 	private async Task<string?> ResolveTradeToken(PendingTrade trade, CancellationToken cancellationToken) {
@@ -746,134 +860,6 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		}
 	}
 
-	private static List<Asset> Surplus(IReadOnlyCollection<Asset> inventory, HashSet<EAssetType>? allowedTypes = null) {
-		var result = new List<Asset>();
-		var groups = new Dictionary<string, List<Asset>>();
-
-		foreach (Asset asset in inventory) {
-			if (allowedTypes != null && !allowedTypes.Contains(asset.Type)) {
-				continue;
-			}
-
-			string key = asset.RealAppID.ToString() + "|" + ((int) asset.Type).ToString() + "|" + ((int) asset.Rarity).ToString();
-			if (!groups.TryGetValue(key, out List<Asset>? group)) {
-				group = new List<Asset>();
-				groups[key] = group;
-			}
-
-			group.Add(asset);
-		}
-
-		foreach (List<Asset> group in groups.Values) {
-			var counts = new Dictionary<string, int>();
-
-			foreach (Asset asset in group) {
-				string classKey = asset.ClassID.ToString(CultureInfo.InvariantCulture) + "|" + asset.InstanceID.ToString(CultureInfo.InvariantCulture);
-				int amount = (int) asset.Amount;
-				counts[classKey] = counts.TryGetValue(classKey, out int current) ? current + amount : amount;
-			}
-
-			int minimum = int.MaxValue;
-			foreach (int count in counts.Values) {
-				if (count < minimum) {
-					minimum = count;
-				}
-			}
-
-			foreach ((string classKey, int count) in counts) {
-				int surplus = count - minimum;
-
-				foreach (Asset asset in group) {
-					if (surplus <= 0) {
-						break;
-					}
-
-					string assetKey = asset.ClassID.ToString(CultureInfo.InvariantCulture) + "|" + asset.InstanceID.ToString(CultureInfo.InvariantCulture);
-					if (!string.Equals(assetKey, classKey, StringComparison.Ordinal)) {
-						continue;
-					}
-
-					uint take = (uint) Math.Min((int) asset.Amount, surplus);
-					result.Add(take == asset.Amount ? asset : CloneAsset(asset, take));
-					surplus -= (int) take;
-				}
-			}
-		}
-
-		return result;
-	}
-
-	private static Asset CloneAsset(Asset asset, uint amount) => new Asset(asset.AppID, asset.ContextID, asset.ClassID, amount, asset.Description, asset.AssetID, asset.InstanceID);
-
-	private static string AssetKey(Asset asset) => asset.AppID.ToString(CultureInfo.InvariantCulture) + "|" + asset.ContextID.ToString(CultureInfo.InvariantCulture) + "|" + asset.AssetID.ToString(CultureInfo.InvariantCulture);
-
-	private static IEnumerable<PendingTrade> BuildTrades(
-		IReadOnlyDictionary<Bot, List<Asset>> sources,
-		IReadOnlyDictionary<MatchTarget, List<Asset>> targets,
-		PluginConfig config
-	) {
-		var used = new HashSet<string>();
-		var usedTargets = new HashSet<string>();
-
-		foreach ((Bot sourceBot, List<Asset> sourceCards) in sources) {
-			var groups = new Dictionary<string, List<Asset>>();
-
-			foreach (Asset asset in sourceCards) {
-				string key = asset.RealAppID.ToString() + "|" + ((int) asset.Type).ToString() + "|" + ((int) asset.Rarity).ToString();
-				if (!groups.TryGetValue(key, out List<Asset>? group)) {
-					group = new List<Asset>();
-					groups[key] = group;
-				}
-
-				group.Add(asset);
-			}
-
-			foreach ((MatchTarget target, List<Asset> targetCards) in targets) {
-				string targetKey = sourceBot.SteamID.ToString(CultureInfo.InvariantCulture) + "|" + target.SteamID.ToString(CultureInfo.InvariantCulture);
-				if (target.LocalBot == sourceBot || usedTargets.Contains(targetKey)) {
-					continue;
-				}
-
-				foreach (List<Asset> group in groups.Values) {
-					if (usedTargets.Contains(targetKey)) {
-						break;
-					}
-
-					Asset example = group[0];
-					if (target.AllowedTypes != null && !target.AllowedTypes.Contains(example.Type)) {
-						continue;
-					}
-
-					List<Asset> receiveCandidates = targetCards
-						.Where(asset => !used.Contains(AssetKey(asset)) && asset.RealAppID == example.RealAppID && asset.Type == example.Type && asset.Rarity == example.Rarity)
-						.Take(config.MaxCardsPerOffer)
-						.ToList();
-
-					if (receiveCandidates.Count == 0) {
-						continue;
-					}
-
-					List<Asset> give = group.Where(asset => !used.Contains(AssetKey(asset))).Take(receiveCandidates.Count).ToList();
-					if (give.Count == 0) {
-						continue;
-					}
-
-					List<Asset> receive = receiveCandidates.Take(give.Count).ToList();
-					if (receive.Count != give.Count || !Trading.IsFairExchange(give, receive)) {
-						continue;
-					}
-
-					foreach (Asset asset in give.Concat(receive)) {
-						used.Add(AssetKey(asset));
-					}
-
-					usedTargets.Add(targetKey);
-					yield return new PendingTrade(sourceBot, target, give, receive);
-				}
-			}
-		}
-	}
-
 	private sealed record AutomationEntry(CancellationTokenSource Cts, int IntervalMinutes, bool DryRun, bool RunImmediately, Bot Bot, JsonElement? BotConfig);
 
 	private sealed record MatchTarget(string Name, ulong SteamID, string? Token, HashSet<EAssetType>? AllowedTypes, Bot? LocalBot, bool MatchEverything = false);
@@ -966,7 +952,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 			ReadInt(element, "DeclineThreshold", value => DeclineThreshold = Math.Clamp(value, 1, 100));
 			ReadInt(element, "AutoBlacklistExpireHours", value => AutoBlacklistExpireHours = Math.Clamp(value, 0, 8760));
 			ReadInt(element, "InventoryCacheMinutes", value => InventoryCacheMinutes = Math.Clamp(value, 1, 1440));
-			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Clamp(value, 1, 5));
+			ReadInt(element, "MaxActiveOffers", value => MaxActiveOffers = Math.Clamp(value, 1, 29));
+			ReadInt(element, "MaxOffersPerPartner", value => MaxOffersPerPartner = Math.Clamp(value, 1, 4));
 			ReadInt(element, "PartnerCooldownHours", value => PartnerCooldownHours = Math.Clamp(value, 1, 8760));
 			ReadInt(element, "AutoIntervalMinutes", value => DefaultAutoIntervalMinutes = Math.Clamp(value, 1, 1440));
 
@@ -1029,7 +1016,8 @@ internal sealed partial class BulkMatchPlugin : IASF, IBot, IBotCommand, IBotMod
 		internal int DeclineThreshold { get; private set; } = 3;
 		internal int AutoBlacklistExpireHours { get; private set; }
 		internal int InventoryCacheMinutes { get; private set; } = 30;
-		internal int MaxActiveOffers { get; private set; } = 5;
+		internal int MaxActiveOffers { get; private set; } = 29;
+		internal int MaxOffersPerPartner { get; private set; } = 4;
 		internal int PartnerCooldownHours { get; private set; } = 6;
 		internal bool AutoBlacklistEnabled { get; private set; } = true;
 		internal string? Message { get; private set; } = "ASF BulkMatch";
